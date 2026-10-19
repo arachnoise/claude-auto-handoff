@@ -718,7 +718,7 @@ async function seedFresh($: EngineInterface): Promise<void> {
     }
     // One line on screen; the model reads the brief from disk. A full brief as the
     // seed showed up as a wall of text the person never wrote.
-    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Open your first reply with the line "↪ Handoff from session ${short(p.oldSession)}".`
+    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Start your first reply with the opening block that section describes; its first line is "↪ Handoff from session ${short(p.oldSession)}".`
     $.prompt.submit({ text }).catch((err: unknown) => {
       handedFrom = undefined
       failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)

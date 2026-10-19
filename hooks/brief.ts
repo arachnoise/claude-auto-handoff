@@ -220,7 +220,7 @@ export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | u
 - **Transcript:** \`${ctx.transcript}\`
 
 ## How to Use This Brief
-${haiku ? 'A model wrote the judgment sections. Code wrote the user messages, the last assistant message, the facts and the numbers.' : 'The writer model did not return a usable brief, so this holds only facts extracted in code. Read the transcript for the rest.'} Treat every line as a starting point, not a fact. Before acting on anything here, spawn a subagent to verify: run git status, gh pr view, or Read the file directly. If a fact is missing, grep the transcript before asking the user.`
+${haiku ? 'A model wrote the judgment sections. Code wrote the user messages, the last assistant message, the facts and the numbers.' : 'The writer model did not return a usable brief, so this holds only facts extracted in code. Read the transcript for the rest.'} Treat every line as a starting point, not a fact. Before acting on a line, check it yourself with one read: git status, gh pr view, or Read the file. If a fact is missing, grep the transcript before asking the user.`
   // A valid Haiku brief already quotes the last request in its own section.
   return [header, haiku?.trim(), codeSections(facts, haiku), factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
 }
