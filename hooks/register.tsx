@@ -5,7 +5,7 @@ import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
 import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
-import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HARD_MARGIN, HEADS_UP_TOKENS, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
+import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
 import type { Config, TemplateKey } from './config.ts'
 
 // At the token threshold, Haiku writes a handoff brief, the mod runs /clear, then seeds the
@@ -503,7 +503,6 @@ async function hardFor($: EngineInterface, sessionId: string): Promise<number> {
 // Once per seeded session, as its floor lands: when the configured threshold leaves less than
 // MIN_HEADROOM above the floor, say so, with the number, the source, and where the line moved to.
 // Without this the 2026-10-04 chain looked like a guard bug; nobody had run `env | grep AUTO_HANDOFF`.
-let headsUpSession: string | undefined
 let warnedSession: string | undefined
 async function warnTightThreshold($: EngineInterface, sessionId: string) {
   if (floor === undefined || warnedSession === sessionId) return
@@ -537,15 +536,7 @@ export const register: Register = (on, options) => {
         return r
       }
       const threshold = await thresholdFor($, sessionId)
-      if (tokens < threshold && gated !== sessionId) {
-        if (tokens >= HEADS_UP_TOKENS && headsUpSession !== sessionId && !shown) {
-          headsUpSession = sessionId
-          const msg = `context ${k(tokens)}: auto-handoff at ${k(threshold)}. Nothing to do; it runs by itself.`
-          await log($, `heads-up session=${sessionId} tokens=${tokens} threshold=${threshold}`)
-          addStep($, { mark: 'warn', text: msg }, { mark: 'warn', text: 'auto-handoff' })
-        }
-        armIdle($, sessionId, tokens); return r
-      }
+      if (tokens < threshold && gated !== sessionId) { armIdle($, sessionId, tokens); return r }
       cancelIdle()
       await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete')
     } catch (err) {

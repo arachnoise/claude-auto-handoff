@@ -321,23 +321,6 @@ describe('auto-handoff', () => {
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
   })
 
-  test('a heads-up shows once at 160k when the threshold is 250k, and no handoff runs', { options: { threshold: 250_000 } }, async ($, on) => {
-    const calls = engine(on, { tokens: 170_000 })
-    await $.turn.complete(TURN)
-    expect(await band($)).toContain('context 170k: auto-handoff at 250k')
-    expect(calls.cleared).toBe(0)
-    await clock.advance(10_000)
-    await $.turn.complete(TURN)
-    expect(await band($)).toBe('')
-  })
-
-  test('no heads-up under 160k', { options: { threshold: 250_000 } }, async ($, on) => {
-    const calls = engine(on, { tokens: 150_000 })
-    await $.turn.complete(TURN)
-    expect(await band($)).toBe('')
-    expect(calls.cleared).toBe(0)
-  })
-
   test('the threshold userConfig field sets the threshold', { options: { threshold: 100_000 } }, async ($, on) => {
     const calls = engine(on, { tokens: 120_000 })
     await $.turn.complete(TURN)
