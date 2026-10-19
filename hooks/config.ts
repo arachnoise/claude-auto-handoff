@@ -31,7 +31,7 @@ export const HARD_MARGIN = 30_000
 // AFTER ms gets one brief written while the cache is still warm (cheap), without /clear. Nothing
 // re-arms it until the user types again; the chat may go cold afterwards, so the brief says so.
 export const PRE_EXPIRY_AFTER_MS = 55 * 60_000
-export const PRE_EXPIRY_MIN_TOKENS = 75_000
+export const PRE_EXPIRY_MIN_TOKENS = 125_000
 // First writer, on the abbreviated transcript. Bench 2026-10-17 (5 sessions): recall 94%, critical 100%,
 // about 20x cheaper than Sonnet. The alias 'haiku' is Haiku 4.5 (83%), so the full id is needed.
 export const FIRST_WRITER_MODEL = 'claude-haiku-5-5'
