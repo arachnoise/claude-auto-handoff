@@ -27,6 +27,8 @@ export const MIN_HEADROOM = 40_000
 // a turn, when no task is mid-step. HARD_MARGIN above it is the hard line, where tool calls are
 // refused and the turn is cut, so a long autonomous run cannot fill the window.
 export const HARD_MARGIN = 30_000
+// One heads-up per session when the context passes this. No prompt: the handoff still runs at the threshold.
+export const HEADS_UP_TOKENS = 160_000
 // Pre-expiry brief (2026-10-16). The prompt cache lasts 1 h. A chat past MIN tokens that sits idle for
 // AFTER ms gets one brief written while the cache is still warm (cheap), without /clear. Nothing
 // re-arms it until the user types again; the chat may go cold afterwards, so the brief says so.

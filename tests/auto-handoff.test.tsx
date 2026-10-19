@@ -321,6 +321,23 @@ describe('auto-handoff', () => {
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
   })
 
+  test('a heads-up shows once at 160k when the threshold is 250k, and no handoff runs', { options: { threshold: 250_000 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000 })
+    await $.turn.complete(TURN)
+    expect(await band($)).toContain('context 170k: auto-handoff at 250k')
+    expect(calls.cleared).toBe(0)
+    await clock.advance(10_000)
+    await $.turn.complete(TURN)
+    expect(await band($)).toBe('')
+  })
+
+  test('no heads-up under 160k', { options: { threshold: 250_000 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 150_000 })
+    await $.turn.complete(TURN)
+    expect(await band($)).toBe('')
+    expect(calls.cleared).toBe(0)
+  })
+
   test('the threshold userConfig field sets the threshold', { options: { threshold: 100_000 } }, async ($, on) => {
     const calls = engine(on, { tokens: 120_000 })
     await $.turn.complete(TURN)
@@ -718,7 +735,7 @@ describe('auto-handoff', () => {
     expect(calls.completes).toBe(0)
   })
 
-  test('the panel above the prompt walks the handoff, then collapses', async ($, on) => {
+  test('the panel above the prompt walks the handoff, then stays until dismissed', async ($, on) => {
     const calls = engine(on, { tokens: 165_000, stepUsage: true })
     expect(await band($)).toBe('')
     await $.turn.complete(TURN)
@@ -740,9 +757,9 @@ describe('auto-handoff', () => {
     const done = await band($)
     expect(done).toContain('✓ handed off · 165k → 47k')
     expect(done).toContain('[open brief](http://127.0.0.1:3846/old-sess)')
-    expect(done).not.toContain('Dismiss')
+    expect(done).toContain('Dismiss')
     await clock.advance(10_000)
-    expect(await band($)).toBe('')
+    expect(await band($)).toContain('✓ handed off · 165k → 47k')
     expect(calls.toasts).toEqual([])
   })
 
