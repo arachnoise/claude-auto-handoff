@@ -1,11 +1,11 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
-import { assembleBrief, briefPrompt, extractFacts, isValidBrief, markUnverifiedFigures } from './brief.ts'
+import { COLD_NOTE, assembleBrief, briefPrompt, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
 import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
-import { BRIEF_DIR, DEFAULTS, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
+import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
 import type { Config, TemplateKey } from './config.ts'
 
 // At the token threshold, Haiku writes a handoff brief, the mod runs /clear, then seeds the
@@ -57,6 +57,26 @@ let transcriptPath: string | undefined
 // and pages landed inside the user's project.
 async function homeDir($: EngineInterface): Promise<string | undefined> {
   return (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+}
+
+// Opt-in (config notesFile). Writes the writer's Notes Block between the file's markers. A missing
+// file, missing markers or a short block change nothing. Text outside the markers is never touched.
+async function writeNotes($: EngineInterface, notesFile: string | undefined, writerText: string | undefined, sessionId: string) {
+  if (!notesFile || !writerText) return
+  try {
+    const block = extractNotesBlock(writerText)
+    if (!block) { await log($, `notes block missing in brief session=${sessionId}`); return }
+    const home = (await homeDir($)) ?? ''
+    const cwd = await $.session.cwd()
+    const path = notesFile.startsWith('~') ? expand(notesFile, home) : /^([a-zA-Z]:)?[\\/]/.test(notesFile) ? notesFile : `${cwd}/${notesFile}`
+    const file = await $.fs.read(path) as string
+    const next = replaceNotesBlock(file, new Date().toISOString().slice(0, 10), block)
+    if (next === undefined) { await log($, `notes file has no markers, left alone: ${path}`); return }
+    await $.fs.write(path, next)
+    await log($, `notes block written to ${path} session=${sessionId}`)
+  } catch (err) {
+    await log($, `notes write failed ${String(err)}`)
+  }
 }
 
 async function log($: EngineInterface, line: string) {
@@ -194,7 +214,8 @@ async function storedLineage($: EngineInterface, sessionId: string): Promise<Lin
   }
 }
 
-async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number) {
+// cold: the pre-expiry brief. Same brief, written for a chat that may go cold; no /clear, no seed.
+async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, cold = false) {
   try {
     const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
     const messages = await $.session.messages()
@@ -209,17 +230,50 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const depth = own ? own.depth : 1
     if (depth !== undefined) facts.depth = depth
     const briefTemplate = await template($, 'briefTemplate')
-    const result = await $.model.complete({
-      model: 'haiku',
-      system: 'You summarize coding sessions into precise handoff briefs.',
-      prompt: briefPrompt(messages, facts, briefTemplate),
-      maxTokens: 4_000,
-      timeoutMs: 60_000,
-    })
+    // Order: Haiku 5.5 on the abbreviated transcript (about $0.02). Then a fork of this session, which
+    // reads the full transcript from the prompt cache (about $0.14 while warm). Then a Sonnet call on
+    // the abbreviated transcript. Last resort: the facts alone.
+    type Reply = { isAnswered: boolean; text?: string; reason?: string }
+    const usable = (r: Reply) => r.isAnswered && !!r.text?.trim() && isValidBrief(r.text, briefTemplate)
+    // First of all: a small, cheap model on the abbreviated transcript.
+    let result: Reply = { isAnswered: false, reason: 'first-writer-not-run' }
+    let writer = FIRST_WRITER_MODEL
+    try {
+      result = await $.model.complete({
+        model: FIRST_WRITER_MODEL,
+        system: 'You summarize coding sessions into precise handoff briefs.',
+        prompt: briefPrompt(messages, facts, briefTemplate, cold ? COLD_NOTE : ''),
+        maxTokens: 12_000,
+        timeoutMs: 150_000,
+      })
+    } catch (err) {
+      result = { isAnswered: false, reason: `first-writer-threw ${String(err)}` }
+    }
+    if (!usable(result)) {
+      await log($, `${FIRST_WRITER_MODEL} brief unusable session=${sessionId} reason=${result.reason ?? (result.isAnswered ? 'no-sections' : 'unknown')}; trying fork`)
+      writer = 'fork'
+      try {
+        result = await $.model.fork({ prompt: forkBriefPrompt(facts, briefTemplate, cold ? COLD_NOTE : '') })
+      } catch (err) {
+        result = { isAnswered: false, reason: `fork-threw ${String(err)}` }
+      }
+    }
+    if (!usable(result)) {
+      await log($, `fork brief unusable session=${sessionId} reason=${result.reason ?? (result.isAnswered ? 'no-sections' : 'unknown')}; trying ${BRIEF_MODEL}`)
+      writer = BRIEF_MODEL
+      result = await $.model.complete({
+        model: BRIEF_MODEL,
+        system: 'You summarize coding sessions into precise handoff briefs.',
+        prompt: briefPrompt(messages, facts, briefTemplate, cold ? COLD_NOTE : ''),
+        maxTokens: 6_000,
+        timeoutMs: 90_000,
+      })
+    }
     // A failed, empty or sectionless reply falls back to the facts.
-    const text = result.isAnswered ? result.text : ''
-    const problem = !result.isAnswered ? result.reason : !text.trim() ? 'empty' : !isValidBrief(text, briefTemplate) ? 'no-sections' : undefined
-    if (problem) await log($, `haiku brief unusable session=${sessionId} reason=${problem}; using facts-only brief`)
+    const text = result.isAnswered ? (result.text ?? '') : ''
+    const problem = !result.isAnswered ? (result.reason ?? 'unknown') : !text.trim() ? 'empty' : !isValidBrief(text, briefTemplate) ? 'no-sections' : undefined
+    await log($, `brief writer=${writer} session=${sessionId} ${problem ? `unusable reason=${problem}` : `ok chars=${text.length}`}`)
+    if (problem) await log($, `brief unusable session=${sessionId} reason=${problem}; using facts-only brief`)
     const checked = markUnverifiedFigures(text, facts)
     if (!problem && checked.flagged.length) await log($, `brief figures not in Handoff Numbers session=${sessionId}: ${checked.flagged.join(', ')}`)
     const home = await homeDir($)
@@ -235,13 +289,27 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const pagesDir = `${briefDir}/pages`
     const chain = own?.chain ?? sessionId
     const header = { from: own?.from, chain, depth: depth !== undefined ? String(depth) : undefined, tokens: String(tokens), at: new Date().toISOString(), cwd }
-    await $.fs.write(briefPath, withHeader(header, brief))
+    await $.fs.write(briefPath, withHeader(header, redactSecrets(brief)))
+    const dropped = missingAnchors(facts.anchors ?? [], text, ...(facts.userLedger ?? []), facts.lastAssistantMessage ?? '')
+    if (dropped.length) await log($, `brief writer left out ${dropped.length} anchors session=${sessionId}: ${dropped.slice(0, 10).join(', ')}`)
+    await writeNotes($, cfg.notesFile, problem ? undefined : text, sessionId)
+    if (cold) {
+      // Pointer for the cold-cache guard hook (~/.claude/hooks/cold-cache-guard.js).
+      await $.fs.write(`${briefDir}/ready-${sessionId}.txt`, briefPath)
+      await log($, `pre-expiry brief written ${briefPath} (${brief.length} chars) session=${sessionId}; chat left as it is`)
+      $.ui.toast(`pre-expiry brief ready: ${briefPath}`)
+      return
+    }
     const link = await viewer($, briefDir, pagesDir, sessionId)
     pending = { oldSession: sessionId, briefPath, tokens, chain, link, problem }
     steps($, [briefStep(problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${sessionId}`, problem ? `clearing-facts-only:${problem}` : 'clearing')
     await log($, `brief written ${briefPath} (${brief.length} chars); queueing /clear`)
-    $.command.run({ command: 'clear' }).catch(async (err: unknown) => {
+    $.command.run({ command: 'clear' }).then(async () => {
+      await log($, `clear finished pending=${pending ? 'yes' : 'no'}`)
+      // Grace period: where the host fires SessionStart(clear), that hook seeds first and this is a no-op.
+      $.clock.after(3_000, () => { seedFresh($).catch(async (err: unknown) => { await log($, `seed fallback error ${String(err)}`) }) })
+    }).catch(async (err: unknown) => {
       pending = undefined
       // fired stays 'clearing', so this session does not try again; it carries on as it is.
       failed($, '/clear was rejected', `this session keeps going; the brief is at ${briefPath}`)
@@ -292,6 +360,30 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   // Not awaited: the brief can take a while and /clear only runs once the session is idle.
   handoff($, sessionId, tokens, threshold).finally(() => { inFlight = false })
   return true
+}
+
+// Pre-expiry brief. One timer, reset by any activity. When it fires on an idle chat, write one brief
+// (no /clear) while the cache is still warm. coldBriefed blocks a second one until the user types.
+let idleTimer: Timer | undefined
+let coldBriefed = false
+function cancelIdle() { idleTimer?.cancel(); idleTimer = undefined }
+function armIdle($: EngineInterface, sessionId: string, tokens: number) {
+  cancelIdle()
+  if (coldBriefed || tokens < PRE_EXPIRY_MIN_TOKENS) return
+  idleTimer = $.clock.after(PRE_EXPIRY_AFTER_MS, () => {
+    idleTimer = undefined
+    preExpiry($, sessionId).catch(async (err: unknown) => { await log($, `pre-expiry error ${String(err)}`) })
+  })
+}
+async function preExpiry($: EngineInterface, sessionId: string) {
+  if (coldBriefed || inFlight || pending || await paneVar($)) return
+  if (await $.session.id() !== sessionId) return
+  const tokens = (await $.session.usage()).context.tokens
+  if (tokens === undefined || tokens < PRE_EXPIRY_MIN_TOKENS) return
+  coldBriefed = true
+  inFlight = true
+  await log($, `pre-expiry session=${sessionId} tokens=${tokens}: idle ${Math.round(PRE_EXPIRY_AFTER_MS / 60000)} min, writing cold-safe brief`)
+  try { await handoff($, sessionId, tokens, 0, true) } finally { inFlight = false }
 }
 
 // Kill switches. AUTO_HANDOFF_DISABLE turns the mod off for one session. DISABLE_AUTO_COMPACT
@@ -403,6 +495,11 @@ async function thresholdFor($: EngineInterface, sessionId: string): Promise<numb
   return sessionId === seededSession ? Math.max(base, (floor ?? 0) + MIN_HEADROOM) : base
 }
 
+// The hard line, HARD_MARGIN above the soft one. Only here are tool calls refused and a turn cut.
+async function hardFor($: EngineInterface, sessionId: string): Promise<number> {
+  return (await thresholdFor($, sessionId)) + HARD_MARGIN
+}
+
 // Once per seeded session, as its floor lands: when the configured threshold leaves less than
 // MIN_HEADROOM above the floor, say so, with the number, the source, and where the line moved to.
 // Without this the 2026-10-04 chain looked like a guard bug; nobody had run `env | grep AUTO_HANDOFF`.
@@ -439,7 +536,8 @@ export const register: Register = (on, options) => {
         return r
       }
       const threshold = await thresholdFor($, sessionId)
-      if (tokens < threshold && gated !== sessionId) return r
+      if (tokens < threshold && gated !== sessionId) { armIdle($, sessionId, tokens); return r }
+      cancelIdle()
       await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete')
     } catch (err) {
       await log($, `turn.complete error ${String(err)}`)
@@ -457,7 +555,7 @@ export const register: Register = (on, options) => {
         const sessionId = await $.session.id()
         const tokens = (await $.session.usage()).context.tokens
         const projected = (tokens ?? 0) + unmeasured
-        const threshold = await thresholdFor($, sessionId)
+        const threshold = await hardFor($, sessionId)
         if (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
           if (!inFlight && !pending) gated = sessionId
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
@@ -483,7 +581,7 @@ export const register: Register = (on, options) => {
         const isSeedTurn = sessionId === seededSession && floor === undefined
         if (tokens !== undefined && !isSeedTurn) {
           const projected = tokens + unmeasured
-          const threshold = await thresholdFor($, sessionId)
+          const threshold = await hardFor($, sessionId)
           const isGated = gated === sessionId
           if ((projected >= threshold || isGated) && await tryHandoff($, sessionId, projected, threshold, `turn.step measured=${tokens}${isGated ? ' gated' : ''}`)) {
             unmeasured = 0
@@ -556,8 +654,10 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    cancelIdle()
     if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
       unattended = 0
+      coldBriefed = false
       if (pausedSession) hidePanel($) // the pause panel's "send a message to resume" is done
       pausedSession = undefined
     }
@@ -573,43 +673,58 @@ export const register: Register = (on, options) => {
     }
     // A /clear of the person's own leaves no handoff to report; the panel from the last one goes too.
     if (e.source === 'clear' && !pending && !inFlight && shown) hidePanel($)
+    await log($, `SessionStart source=${e.source} pending=${pending ? 'yes' : 'no'}`)
     if (e.source !== 'clear' || !pending) return r
-    const p = pending
-    pending = undefined
-    try {
-      const newSession = await $.session.id()
-      seededSession = newSession
-      floor = undefined
-      unmeasured = 0
-      await $.store.set(`fired:${p.oldSession}`, `seeded:${newSession}`)
-      await log($, `seeding new=${newSession} from=${p.oldSession}`)
-      handedFrom = { session: p.oldSession, tokens: p.tokens, link: p.link, problem: p.problem }
-      steps($, [briefStep(p.problem), { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
-      const own = await storedLineage($, p.oldSession)
-      const prior = own ? own.depth : 1
-      lineage = { from: p.oldSession, chain: p.chain, depth: prior !== undefined ? prior + 1 : undefined }
-      await $.store.set(`lineage:${newSession}`, lineage)
-      // The old brief learns where it went, and its chain's pages link forward.
-      try {
-        const old = parseBrief(await $.fs.read(p.briefPath) as string)
-        // viewer: the page link, read by the status line script for the session it handed off to.
-        await $.fs.write(p.briefPath, withHeader({ ...old.header, to: newSession, ...(p.link ? { viewer: p.link } : {}) }, old.body))
-        const briefDir = p.briefPath.replace(/\/[^/]+$/, '')
-        await viewer($, briefDir, `${briefDir}/pages`, p.oldSession)
-      } catch (err) {
-        await log($, `viewer forward link failed ${String(err)}`)
-      }
-      // One line on screen; the model reads the brief from disk. A full brief as the
-      // seed showed up as a wall of text the person never wrote.
-      const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Open your first reply with the line "↪ Handoff from session ${short(p.oldSession)}".`
-      $.prompt.submit({ text }).catch((err: unknown) => {
-        handedFrom = undefined
-        failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
-        return log($, `seed rejected ${String(err)}`)
-      })
-    } catch (err) {
-      await log($, `seed error ${String(err)}`)
-    }
+    await seedFresh($)
     return r
   })
+}
+
+// Seeds the fresh session from the pending handoff. Called from SessionStart(clear) and, as a
+// fallback, when /clear finishes: some hosts (the desktop app) never fire SessionStart for it.
+async function seedFresh($: EngineInterface): Promise<void> {
+  if (!pending) return
+  const p = pending
+  pending = undefined
+  try {
+    let newSession = await $.session.id()
+    // The fallback can run a beat before the host binds the new session: wait for a new id.
+    for (let i = 0; i < 20 && newSession === p.oldSession; i++) {
+      const st = (globalThis as { setTimeout?: (f: () => void, ms: number) => unknown }).setTimeout
+      if (!st) break // no timer in this runtime: take the id as it is
+      await new Promise<void>(r => st(r, 250))
+      newSession = await $.session.id()
+    }
+    seededSession = newSession
+    floor = undefined
+    unmeasured = 0
+    await $.store.set(`fired:${p.oldSession}`, `seeded:${newSession}`)
+    await log($, `seeding new=${newSession} from=${p.oldSession}`)
+    handedFrom = { session: p.oldSession, tokens: p.tokens, link: p.link, problem: p.problem }
+    steps($, [briefStep(p.problem), { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
+    const own = await storedLineage($, p.oldSession)
+    const prior = own ? own.depth : 1
+    lineage = { from: p.oldSession, chain: p.chain, depth: prior !== undefined ? prior + 1 : undefined }
+    await $.store.set(`lineage:${newSession}`, lineage)
+    // The old brief learns where it went, and its chain's pages link forward.
+    try {
+      const old = parseBrief(await $.fs.read(p.briefPath) as string)
+      // viewer: the page link, read by the status line script for the session it handed off to.
+      await $.fs.write(p.briefPath, withHeader({ ...old.header, to: newSession, ...(p.link ? { viewer: p.link } : {}) }, old.body))
+      const briefDir = p.briefPath.replace(/\/[^/]+$/, '')
+      await viewer($, briefDir, `${briefDir}/pages`, p.oldSession)
+    } catch (err) {
+      await log($, `viewer forward link failed ${String(err)}`)
+    }
+    // One line on screen; the model reads the brief from disk. A full brief as the
+    // seed showed up as a wall of text the person never wrote.
+    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Open your first reply with the line "↪ Handoff from session ${short(p.oldSession)}".`
+    $.prompt.submit({ text }).catch((err: unknown) => {
+      handedFrom = undefined
+      failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
+      return log($, `seed rejected ${String(err)}`)
+    })
+  } catch (err) {
+    await log($, `seed error ${String(err)}`)
+  }
 }

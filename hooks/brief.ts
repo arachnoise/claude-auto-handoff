@@ -30,6 +30,55 @@ export type Facts = {
   unattendedCount?: number
   /** Which handoff this is in its chain (1 for the first, 2 for the second, etc.). */
   depth?: number
+  /** Every real user message, oldest first, each shortened to LEDGER_MSG_CHARS. Written by code, never by a model. */
+  userLedger?: string[]
+  /** The last assistant message, verbatim up to LAST_MSG_CHARS. */
+  lastAssistantMessage?: string
+  /** Paths, commands and IDs from recent messages that appear more than once: likely to matter. */
+  anchors?: string[]
+}
+
+const LEDGER_MSG_CHARS = 900
+const LEDGER_TOTAL_CHARS = 12_000
+export const LAST_MSG_CHARS = 6_000
+
+/** Keeps the head and the tail of a long text, saying how much was cut. */
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text
+  const head = Math.ceil(max * 0.6)
+  const tail = max - head
+  return `${text.slice(0, head)}\n[... ${text.length - max} chars cut ...]\n${text.slice(-tail)}`
+}
+
+/** The user's messages in order. Oldest ones go first when the total is over the cap; the first message always stays. */
+export function buildUserLedger(messages: readonly SessionMessage[]): string[] {
+  const out = messages.map(userText).filter((t): t is string => !!t).map(t => clip(t, LEDGER_MSG_CHARS))
+  let total = out.reduce((n, t) => n + t.length, 0)
+  while (out.length > 1 && total > LEDGER_TOTAL_CHARS) total -= out.splice(1, 1)[0]!.length
+  return out
+}
+
+const ANCHOR_TICKS = /`([^`\n]{4,120})`/g
+const ANCHOR_PATHS = /(?:[A-Za-z]:[\\/][^\s`'"<>|]{3,}|~\/[^\s`'"<>|]{3,})/g
+const looksLikeAnchor = (s: string) => /[\\/._-]|\d/.test(s) && !/^\s*(true|false|null|\d{1,3})\s*$/.test(s) && !/\s{2,}/.test(s)
+
+/** Backticked tokens and paths seen in the last 60 messages that occur in at least two of them. Repeats mean the work kept coming back to them. */
+export function collectAnchors(messages: readonly SessionMessage[]): string[] {
+  const count = new Map<string, number>()
+  for (const m of messages.slice(-60)) {
+    const hits = [...m.text.matchAll(ANCHOR_TICKS)].map(x => x[1]!.trim()).filter(looksLikeAnchor)
+    hits.push(...(m.text.match(ANCHOR_PATHS) ?? []).map(p => p.replace(/[.,;:)]+$/, '')))
+    for (const h of new Set(hits)) count.set(h, (count.get(h) ?? 0) + 1)
+  }
+  return [...count].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).map(([a]) => a).slice(0, 30)
+}
+
+const norm = (s: string) => s.toLowerCase().replaceAll('\\', '/').replace(/[*`_]/g, '')
+
+/** Anchors that appear in none of the given texts (the brief and the facts the code adds to it). */
+export function missingAnchors(anchors: readonly string[], ...texts: string[]): string[] {
+  const hay = norm(texts.join('\n'))
+  return anchors.filter(a => !hay.includes(norm(a))).slice(0, 15)
 }
 
 /** The user's own words, or undefined for a harness signal or a tool-result-only message. */
@@ -71,7 +120,13 @@ export function extractFacts(messages: readonly SessionMessage[], ignoreFiles?: 
       if (subject && !commits.includes(subject)) commits.push(subject)
     }
   }
-  return { filesModified: [...files].slice(-20), commits: commits.slice(-10), issues: [...issues].slice(-15), lastUserMessage }
+  const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant' && m.text.trim())?.text.trim()
+  return {
+    filesModified: [...files].slice(-20), commits: commits.slice(-10), issues: [...issues].slice(-15), lastUserMessage,
+    userLedger: buildUserLedger(messages),
+    lastAssistantMessage: lastAssistant ? clip(lastAssistant, LAST_MSG_CHARS) : undefined,
+    anchors: collectAnchors(messages),
+  }
 }
 
 /** The transcript as Haiku reads it. Harness signals are labelled so they are not taken for the user. */
@@ -118,9 +173,17 @@ ${f.issues.length ? f.issues.join(', ') : 'None.'}`
   return withLastMessage ? `${all}\n\n## Last Real User Message (verbatim)\n${f.lastUserMessage ?? 'None found.'}` : all
 }
 
-export function briefPrompt(messages: readonly SessionMessage[], facts: Facts, template: string): string {
+/** Added to the brief prompt when the brief is written while the chat sits idle and may go cold. */
+export const COLD_NOTE = "This brief is written while the chat sits idle. The chat may go cold and be picked up much later by a fresh session that has none of this context. Make the brief self-contained: state exactly where the work stopped, what is DONE and what is not, the next concrete step, and every decision and approval in the user's own words. Name the files and commands to re-check first. Do not rely on anything only this chat remembers."
+
+export function briefPrompt(messages: readonly SessionMessage[], facts: Facts, template: string, extra = ''): string {
   // Data first, instructions last.
-  return `## Extracted Facts\n${factsBlock(facts)}\n\n## Conversation\n${renderTranscript(messages)}\n\n---\n\n${template.trim()}`
+  return `## Extracted Facts\n${factsBlock(facts)}\n\n## Conversation\n${renderTranscript(messages)}\n\n---\n\n${template.trim()}${extra ? `\n\n${extra}` : ''}`
+}
+
+/** For a fork of the session: the conversation is already the context, so only facts and the template go in. */
+export function forkBriefPrompt(facts: Facts, template: string, extra = ''): string {
+  return `The conversation above is the session being handed off. Do not continue its work and make no tool calls. Write only the handoff brief.\n\n## Extracted Facts\n${factsBlock(facts)}\n\n---\n\n${template.trim()}${extra ? `\n\n${extra}` : ''}`
 }
 
 /** A reply that holds none of the template's sections is a dialogue fragment, not a brief. */
@@ -157,9 +220,41 @@ export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | u
 - **Transcript:** \`${ctx.transcript}\`
 
 ## How to Use This Brief
-${haiku ? 'Haiku wrote the judgment sections from conversation text with tool output abbreviated. The facts sections came from tool calls in code.' : 'Haiku did not return a usable brief, so this holds only facts extracted in code. Read the transcript for the rest.'} Treat every line as a starting point, not a fact. Before acting on anything here, spawn a subagent to verify: run git status, gh pr view, or Read the file directly. If a fact is missing, grep the transcript before asking the user.`
+${haiku ? 'A model wrote the judgment sections. Code wrote the user messages, the last assistant message, the facts and the numbers.' : 'The writer model did not return a usable brief, so this holds only facts extracted in code. Read the transcript for the rest.'} Treat every line as a starting point, not a fact. Before acting on anything here, spawn a subagent to verify: run git status, gh pr view, or Read the file directly. If a fact is missing, grep the transcript before asking the user.`
   // A valid Haiku brief already quotes the last request in its own section.
-  return [header, haiku?.trim(), factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
+  return [header, haiku?.trim(), codeSections(facts, haiku), factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
+}
+
+/** Sections the code writes from the transcript, so no model has to copy them (cheaper, and exact). */
+export function codeSections(f: Facts, writerText: string | undefined): string {
+  const parts: string[] = []
+  if (f.userLedger?.length) parts.push(`## User Messages (verbatim, written by code)\nOldest first. This is the record of what the user said and approved. An action is approved only if their words are here.\n\n${f.userLedger.map((t, i) => `${i + 1}. ${t.replaceAll('\n', '\n   ')}`).join('\n')}`)
+  if (f.lastAssistantMessage) parts.push(`## Last Assistant Message (verbatim, written by code)\nThis is what the user was reading when the handoff fired.\n\n${f.lastAssistantMessage}`)
+  const dropped = missingAnchors(f.anchors ?? [], writerText ?? '', ...(f.userLedger ?? []), f.lastAssistantMessage ?? '')
+  if (dropped.length) parts.push(`## Items the writer left out (added by code, unchecked)\nThese paths, commands and names came up more than once in recent messages and are not in the brief above.\n${dropped.map(d => `- \`${d}\``).join('\n')}`)
+  return parts.join('\n\n')
+}
+
+/** The four-line notes block the writer was asked for, or undefined. */
+export function extractNotesBlock(text: string): string | undefined {
+  const at = text.search(/^## Notes Block\s*$/m)
+  if (at < 0) return undefined
+  const rest = text.slice(at).split('\n').slice(1)
+  const end = rest.findIndex(l => l.startsWith('## '))
+  const lines = (end < 0 ? rest : rest.slice(0, end)).map(l => l.trim()).filter(l => /^(State|Next|Open|Files):/.test(l))
+  return lines.length >= 3 ? lines.join('\n') : undefined
+}
+
+const NOTES_START = '<!-- auto-handoff:start -->'
+const NOTES_END = '<!-- auto-handoff:end -->'
+
+/** Puts one dated line block between the markers in a notes file. Text outside the markers is never touched. Returns undefined when the file has no markers. */
+export function replaceNotesBlock(file: string, date: string, block: string): string | undefined {
+  const a = file.indexOf(NOTES_START)
+  const b = file.indexOf(NOTES_END)
+  if (a < 0 || b < a) return undefined
+  const body = block.split('\n').map(l => `- ${l}`).join('\n')
+  return `${file.slice(0, a + NOTES_START.length)}\n(auto, ${date})\n${body}\n${file.slice(b)}`
 }
 
 // A token figure: "93k", "93.1k", "93,105 tokens", "93105 tokens".
@@ -187,4 +282,20 @@ export function markUnverifiedFigures(text: string, f: Facts): { text: string; f
     return `${match} [unverified: not in Handoff Numbers]`
   })
   return { text: marked, flagged }
+}
+
+// Secrets a user pasted into the chat reach the brief through the transcript, and the brief is a
+// file on disk plus a served page. Masked before writing; each pattern keeps a short prefix so the
+// reader still sees which kind of key it was.
+const SECRET_PATTERNS: [RegExp, string][] = [
+  [/\b(sk-or-v1-|sk-ant-[a-z0-9]+-|sk-proj-|sk-)[A-Za-z0-9_-]{20,}/g, '$1[REDACTED]'],
+  [/\b(hf_|ghp_|gho_|ghs_|github_pat_|xox[abp]-|tskey-[a-z]+-)[A-Za-z0-9_-]{16,}/g, '$1[REDACTED]'],
+  [/\b(AKIA)[A-Z0-9]{16}\b/g, '$1[REDACTED]'],
+  [/(PVEAPIToken=[^=\s]+=)[0-9a-f-]{36}/gi, '$1[REDACTED]'],
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/-]{24,}=*/g, '$1[REDACTED]'],
+]
+
+/** Masks API keys and tokens in text that will be written to disk. */
+export function redactSecrets(text: string): string {
+  return SECRET_PATTERNS.reduce((t, [re, to]) => t.replace(re, to), text)
 }

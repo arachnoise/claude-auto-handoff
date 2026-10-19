@@ -5,7 +5,7 @@ import { briefPrompt, extractFacts, factsBlock, hasUnansweredLastRequest, isVali
 import { renderTemplate } from '../hooks/templates.ts'
 import { parseBrief } from '../hooks/viewer.ts'
 
-type Calls = { compacts: number; steps: number; cleared: number; seeded: string[]; written: Record<string, string>; completes: number; tokens: number; prompts: string[]; toasts: string[]; ran: number }
+type Calls = { compacts: number; steps: number; cleared: number; seeded: string[]; written: Record<string, string>; completes: number; tokens: number; prompts: string[]; models: string[]; toasts: string[]; ran: number }
 
 // The test runs sandboxed, with no file access, so these stand in for the files in templates/:
 // the same headings and switches, shorter prose.
@@ -56,8 +56,8 @@ const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
 const files = (written: Record<string, string>) => Object.keys(written).filter(p => !p.endsWith('/auto-handoff.log'))
 
 // The engine beneath the plugin: everything the mod calls, answered from memory.
-function engine(on: On, opts: { tokens: number; files?: Record<string, string>; env?: Record<string, string>; brief?: string | null; messages?: SessionMessage[]; toolChars?: number; streamToolChars?: number; store?: Record<string, unknown>; stepUsage?: boolean; surfaces?: ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; noSh?: boolean }): Calls {
-  const calls: Calls = { compacts: 0, steps: 0, cleared: 0, seeded: [], written: {}, completes: 0, tokens: opts.tokens, prompts: [], toasts: [], ran: 0 }
+function engine(on: On, opts: { tokens: number; files?: Record<string, string>; env?: Record<string, string>; brief?: string | null; briefs?: (string | null)[]; messages?: SessionMessage[]; toolChars?: number; streamToolChars?: number; store?: Record<string, unknown>; stepUsage?: boolean; surfaces?: ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; noSh?: boolean }): Calls {
+  const calls: Calls = { compacts: 0, steps: 0, cleared: 0, seeded: [], written: {}, completes: 0, tokens: opts.tokens, prompts: [], models: [], toasts: [], ran: 0 }
   let sessionId = 'old-session'
   let clears = 0
   mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
@@ -85,10 +85,12 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
   on('model.complete', async (_$, e) => {
     calls.completes++
     calls.prompts.push(e.prompt)
+    calls.models.push(String(e.model))
+    const brief = opts.briefs && calls.completes <= opts.briefs.length ? opts.briefs[calls.completes - 1] : opts.brief
     return {
-      value: opts.brief === null
+      value: brief === null
         ? { isAnswered: false, reason: 'empty-reply', usage: USAGE }
-        : { isAnswered: true, text: opts.brief ?? '## Next Step\nFinish the parser refactor.', usage: USAGE },
+        : { isAnswered: true, text: brief ?? '## Next Step\nFinish the parser refactor.', usage: USAGE },
     }
   })
   on('fs.write', async (_$, e) => {
@@ -242,6 +244,24 @@ describe('auto-handoff', () => {
     expect(calls.completes).toBe(0)
   })
 
+  test('the first writer is Haiku 5.5, and one good reply is the only model call', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.models).toEqual(['claude-haiku-5-5'])
+    expect(calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? '').toContain('brief writer=claude-haiku-5-5')
+  })
+
+  test('an unusable first writer falls through to the next writer', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, briefs: [null] })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.models).toEqual(['claude-haiku-5-5', 'sonnet'])
+    const log = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
+    expect(log).toContain('claude-haiku-5-5 brief unusable')
+    expect(calls.written['/home/test/.claude/state/auto-handoff/old-session.md']).toContain('Finish the parser refactor')
+  })
+
   test('a failed Haiku brief falls back to the facts and still hands off', async ($, on) => {
     const calls = engine(on, { tokens: 190_000, brief: null, messages: [msg('assistant', 'done', [edit('/repo/src/a.ts')])] })
     await $.turn.complete(TURN)
@@ -272,7 +292,27 @@ describe('auto-handoff', () => {
     expect(calls.seeded[0]).not.toContain('http://')
   })
 
-  test('a blank viewer setting means no server, and the link is the local file', { options: { viewer: '' } }, async ($, on) => {
+  const NOTES_BRIEF = '## Next Step\nx\n\n## Notes Block\nState: refactor half done\nNext: run tests\nOpen: none\nFiles: a.ts'
+  test('notesFile: the notes block lands between the markers, the rest of the file is untouched', { options: { notesFile: 'tasks.md' } }, async ($, on) => {
+    const file = 'top\n<!-- auto-handoff:start -->\nold\n<!-- auto-handoff:end -->\nbottom'
+    const calls = engine(on, { tokens: 165_000, brief: NOTES_BRIEF, files: { '/home/test/proj/tasks.md': file } })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    const out = calls.written['/home/test/proj/tasks.md'] ?? ''
+    expect(out.startsWith('top\n<!-- auto-handoff:start -->')).toBe(true)
+    expect(out).toContain('- State: refactor half done')
+    expect(out).toContain('- Files: a.ts')
+    expect(out.endsWith('<!-- auto-handoff:end -->\nbottom')).toBe(true)
+    expect(out).not.toContain('old')
+  })
+  test('notesFile without markers: the file is left alone and the handoff still runs', { options: { notesFile: 'tasks.md' } }, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, brief: NOTES_BRIEF, files: { '/home/test/proj/tasks.md': 'no markers here' } })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.cleared).toBe(1)
+    expect(calls.written['/home/test/proj/tasks.md']).toBeUndefined()
+  })
+  test('a blank viewer setting means no server, and the link is the local file',{ options: { viewer: '' } }, async ($, on) => {
     const calls = engine(on, { tokens: 165_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
@@ -471,7 +511,7 @@ describe('auto-handoff', () => {
   test('a seeded session measures its floor at its first request, not at the end of its first turn', async ($, on) => {
     // Seen live: the seed turn read the whole mod and ran the suite three times, 47k to 129k,
     // with the pre-request check off; the floor landed at 129k and the next handoff moved out to 179k.
-    const calls = engine(on, { tokens: 165_000, stepUsage: true, toolChars: 560_000 })
+    const calls = engine(on, { tokens: 165_000, stepUsage: true, toolChars: 640_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     await $.classic.SessionStart({ source: 'clear' })
@@ -766,14 +806,14 @@ describe('auto-handoff', () => {
   })
 
   test('a refused tool call hands off at the next request, and the stop line does not claim a size under the threshold', async ($, on) => {
-    const calls = engine(on, { tokens: 84_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
+    const calls = engine(on, { tokens: 114_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
     const refused = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
     expect('deny' in refused).toBe(true)
     calls.tokens = 72_500 // the next measurement comes in under the threshold
     const chunks = await step($)
     expect(calls.steps).toBe(0)
     const text = chunks.map(c => c.text ?? '').join('')
-    expect(text).toContain('A tool call was refused at the handoff threshold (80k)')
+    expect(text).toContain('A tool call was refused at the handoff threshold (110k)')
     expect(text).not.toContain('would carry')
     await settle(() => calls.cleared > 0)
     expect(calls.cleared).toBe(1)

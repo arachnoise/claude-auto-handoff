@@ -18,9 +18,25 @@ export const BRIEF_DIR = '.claude/state/auto-handoff'
 // that never count as edits.
 // viewer: where the mod serves the brief pages, "host:port"; "tailscale" as the host means this
 // machine's Tailscale IP, or 127.0.0.1 without Tailscale. Blank: no server, and the link is the local file.
-export type Config = { threshold: number; maxUnattended: number; briefTemplate: string; instructionsTemplate: string; ignoreFiles?: RegExp; viewer: string }
+export type Config = { threshold: number; maxUnattended: number; briefTemplate: string; instructionsTemplate: string; ignoreFiles?: RegExp; viewer: string; notesFile?: string }
+// notesFile (opt-in): a file with <!-- auto-handoff:start --> and <!-- auto-handoff:end --> markers.
+// After each handoff the code writes a short State/Next/Open/Files block between them. No markers, no write.
 export const DEFAULTS: Config = { threshold: 160_000, maxUnattended: 2, briefTemplate: '~/.claude/auto-handoff/brief.md', instructionsTemplate: '~/.claude/auto-handoff/instructions.md', viewer: 'tailscale:3846' }
 export const MIN_HEADROOM = 40_000
+// Local change (2026-10-15). The configured threshold is a soft line: it hands off only at the end of
+// a turn, when no task is mid-step. HARD_MARGIN above it is the hard line, where tool calls are
+// refused and the turn is cut, so a long autonomous run cannot fill the window.
+export const HARD_MARGIN = 30_000
+// Pre-expiry brief (2026-10-16). The prompt cache lasts 1 h. A chat past MIN tokens that sits idle for
+// AFTER ms gets one brief written while the cache is still warm (cheap), without /clear. Nothing
+// re-arms it until the user types again; the chat may go cold afterwards, so the brief says so.
+export const PRE_EXPIRY_AFTER_MS = 55 * 60_000
+export const PRE_EXPIRY_MIN_TOKENS = 75_000
+// First writer, on the abbreviated transcript. Bench 2026-10-17 (5 sessions): recall 94%, critical 100%,
+// about 20x cheaper than Sonnet. The alias 'haiku' is Haiku 4.5 (83%), so the full id is needed.
+export const FIRST_WRITER_MODEL = 'claude-haiku-5-5'
+// Writes the brief when the first writer and the session fork both fail.
+export const BRIEF_MODEL = 'sonnet'
 // Each template's default, a file in the mod's templates/ folder.
 export const TEMPLATES = [['briefTemplate', 'brief.md'], ['instructionsTemplate', 'instructions.md']] as const
 export type TemplateKey = typeof TEMPLATES[number][0]
@@ -49,6 +65,7 @@ export function parseConfig(options: Record<string, unknown>): Config {
   instructionsTemplate: str(options.instructionsTemplate, DEFAULTS.instructionsTemplate),
   ignoreFiles: pattern(options.ignoreFiles),
   viewer: typeof options.viewer === 'string' ? options.viewer.trim() : DEFAULTS.viewer,
+  notesFile: typeof options.notesFile === 'string' && options.notesFile.trim() ? options.notesFile.trim() : undefined,
   }
 }
 
