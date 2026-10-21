@@ -256,7 +256,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 165_000, briefs: [null] })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    expect(calls.models).toEqual(['claude-haiku-5-5', 'sonnet'])
+    expect(calls.models).toEqual(['claude-haiku-5-5', 'claude-sonnet-5-5'])
     const log = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
     expect(log).toContain('claude-haiku-5-5 brief unusable')
     expect(calls.written['/home/test/.claude/state/auto-handoff/old-session.md']).toContain('Finish the parser refactor')

@@ -265,7 +265,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
         model: BRIEF_MODEL,
         system: 'You summarize coding sessions into precise handoff briefs.',
         prompt: briefPrompt(messages, facts, briefTemplate, cold ? COLD_NOTE : ''),
-        maxTokens: 6_000,
+        maxTokens: 12_000,
         timeoutMs: 90_000,
       })
     }

@@ -36,7 +36,7 @@ export const PRE_EXPIRY_MIN_TOKENS = 125_000
 // about 20x cheaper than Sonnet. The alias 'haiku' is Haiku 4.5 (83%), so the full id is needed.
 export const FIRST_WRITER_MODEL = 'claude-haiku-5-5'
 // Writes the brief when the first writer and the session fork both fail.
-export const BRIEF_MODEL = 'sonnet'
+export const BRIEF_MODEL = 'claude-sonnet-5-5'
 // Each template's default, a file in the mod's templates/ folder.
 export const TEMPLATES = [['briefTemplate', 'brief.md'], ['instructionsTemplate', 'instructions.md']] as const
 export type TemplateKey = typeof TEMPLATES[number][0]
