@@ -25,4 +25,4 @@ Rules for the continued work:
 5. Project rules still apply in full: CLAUDE.md, rollback before changes, read-back before you say "done". If the brief and CLAUDE.md disagree, follow CLAUDE.md and say so.
 6. If the brief lacks a fact you need, read the transcript file named in the brief header. Do not guess it, and do not ask the user for what they already sent.
 
-**You MUST produce a text response before ending your turn, even if every tool call returned empty results.**
+**You MUST produce a text response before ending your turn, even if every tool call returned empty results**, because the user sees only text and a silent turn looks like a failed handoff.
