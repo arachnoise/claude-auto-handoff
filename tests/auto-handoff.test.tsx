@@ -450,6 +450,17 @@ describe('auto-handoff', () => {
     expect(calls.written['/home/test/.claude/auto-handoff/instructions.md']).toContain('{{#priority}}')
   })
 
+  test('with no SessionStart, the first prompt writes missing templates once', async ($, on) => {
+    const calls = engine(on, { tokens: 1_000, files: { '/home/test/.claude/auto-handoff/brief.md': 'mine' } })
+    await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
+    expect(files(calls.written)).toContain('/home/test/.claude/auto-handoff/instructions.md')
+    const log = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
+    expect(log).toContain('startup chores ran on the first prompt')
+    await $.prompt.submit({ text: 'again', origin: { kind: 'composer' } } as never)
+    const after = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
+    expect(after.split('startup chores ran').length - 1).toBe(1)
+  })
+
   test('renderTemplate keeps the branch that matches the flag', async () => {
     const t = 'A\n{{#priority}}P{{/priority}}{{^priority}}N{{/priority}}\nB'
     expect(renderTemplate(t, { priority: true })).toBe('A\nP\nB')

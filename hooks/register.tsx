@@ -51,6 +51,9 @@ let unmeasured = 0
 let gated: string | undefined
 // From the latest SessionStart; /clear starts a new transcript file.
 let transcriptPath: string | undefined
+// Set once the startup chores ran. A plugin ahead of this one can swallow SessionStart (the
+// desktop app's cc-plugin-sec-default did from 2026-10-10), so the first prompt runs them instead.
+let startedUp = false
 
 // Windows sets USERPROFILE, not HOME. With HOME unset, every path built on it began with
 // "undefined/", which $.fs resolves under the session's working directory: briefs, templates
@@ -163,6 +166,12 @@ async function launchServer($: EngineInterface, pagesDir: string, addr: { host: 
 // Brings the server back if it died (a reboot, a crash). Called on startup and after each turn,
 // at most once in five minutes. Sessions with the kill switches set serve too: the switches stop
 // handoffs, and serving old briefs is not one.
+async function startup($: EngineInterface) {
+  startedUp = true
+  await writeMissingTemplates($)
+  await keepServing($)
+}
+
 async function keepServing($: EngineInterface) {
   if (Date.now() - lastServeTry < 300_000) return
   lastServeTry = Date.now()
@@ -658,6 +667,10 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     cancelIdle()
+    if (!startedUp) {
+      await startup($)
+      await log($, 'startup chores ran on the first prompt: no SessionStart reached this mod')
+    }
     if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
       unattended = 0
       coldBriefed = false
@@ -670,10 +683,7 @@ export const register: Register = (on, options) => {
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
     if (e.transcript_path) transcriptPath = e.transcript_path
-    if (e.source === 'startup') {
-      await writeMissingTemplates($)
-      await keepServing($)
-    }
+    if (e.source === 'startup') await startup($)
     // A /clear of the person's own leaves no handoff to report; the panel from the last one goes too.
     if (e.source === 'clear' && !pending && !inFlight && shown) hidePanel($)
     await log($, `SessionStart source=${e.source} pending=${pending ? 'yes' : 'no'}`)
