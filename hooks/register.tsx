@@ -49,10 +49,8 @@ let unmeasured = 0
 // tool output at CHARS_PER_TOKEN, which ran high in a live test (projected 83.7k, measured 72.5k)
 // and left a session that stopped working with no handoff.
 let gated: string | undefined
-// From the latest SessionStart; /clear starts a new transcript file.
-let transcriptPath: string | undefined
-// Set once the startup chores ran. A plugin ahead of this one can swallow SessionStart (the
-// desktop app's cc-plugin-sec-default did from 2026-10-10), so the first prompt runs them instead.
+// Set once the startup chores ran, on the first prompt. The mod has no classic.SessionStart hook:
+// cc-plugin-sec-default skips it for installed mods (from 2026-10-10) and prints a notice each session.
 let startedUp = false
 
 // Windows sets USERPROFILE, not HOME. With HOME unset, every path built on it began with
@@ -290,7 +288,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const brief = assembleBrief({
       sessionId,
       // Claude Code keeps transcripts under the cwd with every non-alphanumeric character as '-'.
-      transcript: transcriptPath ?? `~/.claude/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sessionId}.jsonl`,
+      transcript: `~/.claude/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sessionId}.jsonl`,
       instructions: await template($, 'instructionsTemplate') || LAST_RESORT_INSTRUCTIONS,
     }, facts, problem ? undefined : checked.text)
     const briefDir = `${home}/${BRIEF_DIR}`
@@ -316,7 +314,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     await log($, `brief written ${briefPath} (${brief.length} chars); queueing /clear`)
     $.command.run({ command: 'clear' }).then(async () => {
       await log($, `clear finished pending=${pending ? 'yes' : 'no'}`)
-      // Grace period: where the host fires SessionStart(clear), that hook seeds first and this is a no-op.
+      // Grace period: the host binds the new session id before the seed goes in.
       $.clock.after(3_000, () => { seedFresh($).catch(async (err: unknown) => { await log($, `seed fallback error ${String(err)}`) }) })
     }).catch(async (err: unknown) => {
       pending = undefined
@@ -679,22 +677,9 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   })
-
-  on('classic.SessionStart', async ($, e, next) => {
-    const r = await next(e)
-    if (e.transcript_path) transcriptPath = e.transcript_path
-    if (e.source === 'startup') await startup($)
-    // A /clear of the person's own leaves no handoff to report; the panel from the last one goes too.
-    if (e.source === 'clear' && !pending && !inFlight && shown) hidePanel($)
-    await log($, `SessionStart source=${e.source} pending=${pending ? 'yes' : 'no'}`)
-    if (e.source !== 'clear' || !pending) return r
-    await seedFresh($)
-    return r
-  })
 }
 
-// Seeds the fresh session from the pending handoff. Called from SessionStart(clear) and, as a
-// fallback, when /clear finishes: some hosts (the desktop app) never fire SessionStart for it.
+// Seeds the fresh session from the pending handoff, 3 s after /clear finishes.
 async function seedFresh($: EngineInterface): Promise<void> {
   if (!pending) return
   const p = pending

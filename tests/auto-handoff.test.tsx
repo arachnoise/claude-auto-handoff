@@ -126,7 +126,6 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
     calls.seeded.push(e.text)
     return { text: e.text }
   })
-  on('classic.SessionStart', async () => ({}))
   on('session.compact', async (_$, e) => {
     calls.compacts++
     return { messages: e.messages }
@@ -202,7 +201,7 @@ describe('auto-handoff', () => {
     expect(log).toContain('brief written /home/test/.claude/state/auto-handoff/old-session.md')
     expect(calls.cleared).toBe(1)
 
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded.length).toBe(1)
     // The seed is one line pointing at the brief on disk, not the brief itself.
@@ -286,7 +285,7 @@ describe('auto-handoff', () => {
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     expect(calls.written['/home/test/.claude/state/auto-handoff/pages/old-session.html']).toBeDefined()
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
     expect(calls.seeded[0]).not.toContain('http://')
@@ -316,7 +315,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 165_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
   })
@@ -345,7 +344,7 @@ describe('auto-handoff', () => {
     expect(brief).toContain('continue that work immediately')
     expect(brief).toContain('You MUST produce a text response')
     expect(brief).not.toContain('PRIORITY')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded[0]).toContain('follow its Instructions section')
   })
@@ -361,7 +360,7 @@ describe('auto-handoff', () => {
     expect(first.depth).toBe('1')
     expect(calls.prompts[0]).toContain('**Handoff depth:** 1')
     expect(calls.written[`${dir}/pages/old-session.html`]).toContain('Session Context')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     // No Tailscale in the test, so the server falls back to localhost.
     expect(calls.seeded[0]).toContain('(readable copy: http://127.0.0.1:3846/old-sess)')
@@ -445,8 +444,8 @@ describe('auto-handoff', () => {
 
   test('a new session writes missing templates and leaves existing ones alone', async ($, on) => {
     const calls = engine(on, { tokens: 1_000, files: { '/home/test/.claude/auto-handoff/brief.md': 'mine' } })
-    await $.classic.SessionStart({ source: 'startup' })
-    expect(files(calls.written)).toEqual(['/home/test/.claude/auto-handoff/instructions.md'])
+    await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
+    expect(files(calls.written).filter(f => !f.endsWith('.log'))).toEqual(['/home/test/.claude/auto-handoff/instructions.md'])
     expect(calls.written['/home/test/.claude/auto-handoff/instructions.md']).toContain('{{#priority}}')
   })
 
@@ -497,7 +496,7 @@ describe('auto-handoff', () => {
 
   test('a /clear from the user without a pending handoff seeds nothing', async ($, on) => {
     const calls = engine(on, { tokens: 1_000 })
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     expect(calls.seeded.length).toBe(0)
   })
 
@@ -506,7 +505,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 31_000, env: { AUTO_HANDOFF_TOKENS: '20000' } })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     await $.turn.complete(TURN) // the seed turn: sets the floor
     await $.turn.complete(TURN) // still ~31k: below floor + growth (a quarter of the threshold)
@@ -525,7 +524,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 165_000, stepUsage: true, toolChars: 640_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
 
     calls.tokens = 47_000 // the fresh session, brief and CLAUDE.md loaded
@@ -546,7 +545,7 @@ describe('auto-handoff', () => {
       await $.turn.complete(TURN)
       await settle(() => calls.cleared > before)
       if (calls.cleared === before) return
-      await $.classic.SessionStart({ source: 'clear' })
+      await clock.advance(3_000)
       await settle(() => calls.seeded.length >= calls.cleared)
       await $.turn.complete(TURN) // seed turn sets the floor
       calls.tokens += 60_000
@@ -571,7 +570,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 120_000, env: { AUTO_HANDOFF_TOKENS: '100000' } })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 90_000 // floor 90k: the line moves to 130k
     await $.turn.complete(TURN) // seed turn sets the floor
@@ -591,7 +590,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 85_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 45_000
     await $.turn.complete(TURN) // seed turn sets the floor: 35k of headroom, under the 40k minimum
@@ -612,7 +611,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 65_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 45_000
     await $.turn.complete(TURN)
@@ -623,7 +622,7 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 165_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 45_000
     await $.turn.complete(TURN)
@@ -741,7 +740,7 @@ describe('auto-handoff', () => {
     await clock.advance(100)
     expect(await band($)).not.toBe(clearing) // the spinner moved
 
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(await band($)).toContain('✓ cleared')
     expect(await band($)).toContain('starting the fresh session')
@@ -763,7 +762,7 @@ describe('auto-handoff', () => {
     await settle(() => calls.cleared > 0)
     await settle(() => calls.toasts.length > 0)
     expect(calls.toasts).toEqual(['context 165k is past 160k: handing off'])
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 47_000
     await step($, 0)
@@ -776,7 +775,7 @@ describe('auto-handoff', () => {
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     expect(await band($)).toContain('⚠ brief is facts only: the summary failed (empty-reply)')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 47_000
     await step($, 0)
@@ -838,26 +837,11 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(0)
   })
 
-  test("the person's own /clear dismisses the panel when no handoff is under way", async ($, on) => {
-    const calls = engine(on, { tokens: 165_000, stepUsage: true, brief: null })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
-    calls.tokens = 47_000
-    await step($, 0)
-    await clock.advance(10_000)
-    expect(await band($)).toContain('⚠ brief is facts only') // sticky
-    await $.classic.SessionStart({ source: 'clear' })
-    expect(await band($)).toBe('')
-    expect(calls.seeded.length).toBe(1)
-  })
-
   test('the handoff\'s own /clear keeps the panel', async ($, on) => {
     const calls = engine(on, { tokens: 165_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(await band($)).toContain('✓ cleared')
   })
