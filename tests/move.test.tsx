@@ -3,24 +3,19 @@ import type { TestBody } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
 import { CARRIED_CLOSE, CARRIED_NOTE, CARRIED_OPEN, carriedOf, carryBrief, extractFacts, userText } from '../hooks/brief.ts'
 import { parseConfig } from '../hooks/config.ts'
+import { LOG_FILE, TURN, USAGE, msg, settle as settleFor, stubCommon, stubFsRead } from './helpers.tsx'
 
 // Step D (2026-11-19): moveOnNextMessage. The brief is written at the soft line and the chat stays;
 // the user's next message is held, the chat is cleared, and the message goes into the fresh chat.
 
-declare const setTimeout: (fn: (...args: never[]) => void, ms: number) => unknown
 type T$ = Parameters<TestBody>[0]
 
 const ON = { options: { moveOnNextMessage: true } }
 const DIR = '/home/test/.claude/state/auto-handoff'
 const BRIEF = `${DIR}/old-session.md`
-const LOG_FILE = `${DIR}/auto-handoff.log`
 const INSTRUCTIONS = '## Instructions\n\nThis turn was triggered by the system, not by a user.\n'
 const TEMPLATE = 'Write a handoff brief.\n\n## Next Step\nThe next action.\n'
-const TURN = { answer: 'ok', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' } as const
-const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-const msg = (role: 'user' | 'assistant', text: string, toolUses: SessionMessage['toolUses'] = []): SessionMessage => ({ role, text, toolUses })
 const CHAT: SessionMessage[] = [msg('user', 'please refactor the parser'), msg('assistant', 'Done. Shall I also delete the old parser file?')]
-const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
 const typed = (text: string, kind = 'composer', more: Record<string, unknown> = {}) => ({ text, origin: { kind }, ...more }) as never
 const waitRecord = (count = 2) => ({ briefPath: BRIEF, tokens: 165_000, chain: 'old-session', count, at: 1 })
 
@@ -39,32 +34,17 @@ function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>;
   on('store.set', async (_$, e) => { calls.store[e.key] = JSON.parse(JSON.stringify(e.value)); return { value: undefined } })
   on('store.delete', async (_$, e) => { delete calls.store[e.key]; return { value: undefined } })
   on('session.surfaces', async () => ({ value: ['terminal'] }))
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => { const { Box } = $.ui.resolve(e); return <Box /> })
-  on('turn.complete', async () => ({ text: 'ok' }))
+  stubCommon(on, calls.written, calls.toasts)
   on('session.usage', async () => ({ value: { startedAt: 0, context: { tokens: calls.tokens, window: 400_000 }, rateLimits: [] } }))
   on('session.id', async () => ({ value: sessionId }))
-  on('session.cwd', async () => ({ value: '/home/test/proj' }))
   on('session.messages', async () => ({ value: calls.messages }))
-  on('fs.read', async (_$, e) => {
-    const path = posix(e.path)
-    const text = calls.written[path]
-    if (text === undefined && path.endsWith('/templates/brief.md')) return { value: TEMPLATE }
-    if (text === undefined && path.endsWith('/templates/instructions.md')) return { value: INSTRUCTIONS }
-    if (text === undefined) throw new Error(`ENOENT ${e.path}`)
-    return { value: text }
-  })
-  on('fs.write', async (_$, e) => { calls.written[posix(e.path)] = e.text; return { value: undefined } })
-  on('fs.list', async (_$, e) => {
-    const dir = posix(e.path)
-    return { value: Object.keys(calls.written).filter(p => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/')).map(p => ({ name: p.slice(dir.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })) }
-  })
+  stubFsRead(on, path => calls.written[path], TEMPLATE, INSTRUCTIONS)
   on('process.run', async () => { throw new Error('ENOENT sh') }) // as on Windows: the log goes through fs.write
   on('model.complete', async () => {
     calls.completes++
     await gate
     return { value: { isAnswered: true, text: '## Next Step\nFinish the parser refactor.', usage: USAGE } }
   })
-  on('ui.toast', async (_$, e) => { calls.toasts.push(e.text); return { value: undefined } })
   on('command.run', async () => {
     if (opts.rejectClear) throw new Error('$.command.run is not available in this mode')
     calls.cleared++
@@ -83,9 +63,7 @@ function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>;
   return calls
 }
 
-async function settle(check: () => boolean) {
-  for (let i = 0; i < 80 && !check(); i++) await new Promise(r => setTimeout(r, 10))
-}
+const settle = (check: () => boolean) => settleFor(check, 80)
 const logOf = (calls: Calls) => calls.written[LOG_FILE] ?? ''
 // The soft line with the option on: the turn ends past the threshold and the brief lands.
 async function toWaiting($: T$, calls: Calls) {

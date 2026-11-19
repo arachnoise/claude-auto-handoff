@@ -4,6 +4,7 @@ import type { On, SessionMessage } from 'claude-code'
 import { briefPrompt, extractFacts, factsBlock, hasUnansweredLastRequest, isValidBrief, markUnverifiedFigures } from '../hooks/brief.ts'
 import { renderTemplate } from '../hooks/templates.ts'
 import { parseBrief } from '../hooks/viewer.ts'
+import { LOG_FILE, TURN, USAGE, msg, settle as settleFor, stubCommon, stubFsRead } from './helpers.tsx'
 
 type Calls = { compacts: number; steps: number; cleared: number; seeded: string[]; written: Record<string, string>; completes: number; tokens: number; prompts: string[]; models: string[]; toasts: string[]; ran: number }
 
@@ -40,20 +41,10 @@ const BASIC: SessionMessage[] = [
   { role: 'assistant', text: 'on it', toolUses: [{ tool_use_id: 'r1', tool: 'Read', input: { file_path: 'src/parser.ts' } }] },
 ]
 
-const msg = (role: 'user' | 'assistant', text: string, toolUses: SessionMessage['toolUses'] = []): SessionMessage => ({ role, text, toolUses })
 const bash = (command: string, text?: string, isError?: true) => ({ tool_use_id: 'b', tool: 'Bash', input: { command }, ...(text === undefined ? {} : { text }), ...(isError ? { isError } : {}) })
 const edit = (file_path: string, tool = 'Edit') => ({ tool_use_id: 'e', tool, input: { file_path } })
 
-const TURN = { answer: 'ok', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' } as const
-const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-// The test runs under bun, which has timers; the hooks lib (es2023, no DOM) does not declare them.
-declare const setTimeout: (fn: (...args: never[]) => void, ms: number) => unknown
-
-// On Windows the engine hands fs hooks "/home/test/x" as "D:\home\test\x";
-// the fake file store keys on the POSIX spelling either way.
-const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
-// The mod's log lands in the fake file store too (sh append or fs.write); assertions about the files a handoff writes skip it.
-const LOG_FILE = '/home/test/.claude/state/auto-handoff/auto-handoff.log'
+// Assertions about the files a handoff writes skip the mod's log.
 const files = (written: Record<string, string>) => Object.keys(written).filter(p => !p.endsWith('/auto-handoff.log'))
 
 // The engine beneath the plugin: everything the mod calls, answered from memory.
@@ -64,24 +55,11 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
   mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
   clock = mock.clock(on) // the panel's spinner and collapse timers
   on('session.surfaces', async () => ({ value: opts.surfaces ?? ['terminal'] }))
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => { // the engine draws nothing in the band
-    const { Box } = $.ui.resolve(e)
-    return <Box />
-  })
+  stubCommon(on, calls.written, calls.toasts)
   mock.store(on, opts.store) // the test's $ has no store noun: what the mod finds in its store is seeded here
-  on('turn.complete', async () => ({ text: 'ok' }))
   on('session.usage', async () => ({ value: { startedAt: 0, context: { tokens: calls.tokens, window: 200_000 }, rateLimits: [] } }))
   on('session.id', async () => ({ value: sessionId }))
-  on('session.cwd', async () => ({ value: '/home/test/proj' }))
-  on('fs.read', async (_$, e) => {
-    const path = posix(e.path)
-    const text = calls.written[path] ?? opts.files?.[path]
-    // The shipped defaults: the real files in the mod's templates/ folder.
-    if (text === undefined && path.endsWith("/templates/brief.md")) return { value: SHIPPED_BRIEF }
-    if (text === undefined && path.endsWith("/templates/instructions.md")) return { value: SHIPPED_INSTRUCTIONS }
-    if (text === undefined) throw new Error(`ENOENT ${e.path}`)
-    return { value: text }
-  })
+  stubFsRead(on, path => calls.written[path] ?? opts.files?.[path], SHIPPED_BRIEF, SHIPPED_INSTRUCTIONS) // the shipped defaults: the real files in the mod's templates/ folder
   on('session.messages', async () => ({ value: opts.messages ?? BASIC }))
   on('model.complete', async (_$, e) => {
     calls.completes++
@@ -94,17 +72,6 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
         : { isAnswered: true, text: brief ?? '## Next Step\nFinish the parser refactor.', usage: USAGE },
     }
   })
-  on('fs.write', async (_$, e) => {
-    calls.written[posix(e.path)] = e.text
-    return { value: undefined }
-  })
-  on('fs.list', async (_$, e) => {
-    const dir = posix(e.path)
-    return {
-      value: Object.keys(calls.written).filter(p => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/'))
-        .map(p => ({ name: p.slice(dir.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })),
-    }
-  })
   on('process.run', async (_$, e) => {
     // No `sh`, as on Windows: every sh call refused. The log's `sh` append is kept in the file store.
     if (opts.noSh && e.argv[0] === 'sh') throw new Error('ENOENT sh')
@@ -113,10 +80,6 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
       calls.written[path] = `${calls.written[path] ?? ''}${e.argv[4]}\n`
     }
     return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  on('ui.toast', async (_$, e) => {
-    calls.toasts.push(e.text)
-    return { value: undefined }
   })
   on('command.run', async () => {
     if (opts.rejectClear) throw new Error('clear refused')
@@ -185,9 +148,7 @@ async function runToSeed($: Parameters<TestBody>[0], calls: Calls) {
   await settle(() => calls.seeded.length > 0)
 }
 
-async function settle(check: () => boolean) {
-  for (let i = 0; i < 50 && !check(); i++) await new Promise(r => setTimeout(r, 10))
-}
+const settle = (check: () => boolean) => settleFor(check, 50)
 
 describe('auto-handoff', () => {
   test('below the threshold nothing happens', async ($, on) => {
