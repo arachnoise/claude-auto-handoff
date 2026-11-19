@@ -69,12 +69,22 @@ export function parseConfig(options: Record<string, unknown>): Config {
   }
 }
 
+// Every line the mod writes into the chat starts with this: the seed, a refused tool call, the stop line.
+export const HANDOFF_TAG = '[auto-handoff]'
 // The seed prompt's first characters; the render hook knows the seed row by them.
-export const SEED_PREFIX = '[auto-handoff] ↪ Handoff from session'
+export const SEED_PREFIX = `${HANDOFF_TAG} ↪ Handoff from session`
+// Under this mark the seed holds text copied for the user (brief.ts seedTail).
+export const SEED_TAIL_MARK = '\n\n---\n\n'
 // The seed text with its brief path and viewer URL as markdown links. The path becomes a
-// file: link labelled by its file name; the URL links to itself. Exported for the test.
+// file: link labelled by its file name; the URL links to itself. Only the first line is the
+// mod's own: what follows is copied text, already markdown, and is left as it is. Exported for the test.
 export function linkify(text: string): string {
-  return text
+  const end = text.indexOf('\n')
+  const head = end < 0 ? text : text.slice(0, end)
+  return head
     .replace(/(?<=\bat )(\/\S+\.md)(?=[\s)]|$)/, (p) => `[${p.slice(p.lastIndexOf('/') + 1)}](file://${p})`)
-    .replace(/(https?:\/\/[^\s)]+)/, (u) => `[${u}](${u})`)
+    .replace(/(https?:\/\/[^\s)]+)/, (u) => `[${u}](${u})`) + text.slice(head.length)
 }
+
+/** A local path as a file: URL. A Windows path (C:\Users\x) becomes file:///C:/Users/x; spaces are escaped. */
+export const fileUrl = (path: string) => `file:///${path.replaceAll('\\', '/').replace(/^\/+/, '').replace(/ /g, '%20')}`

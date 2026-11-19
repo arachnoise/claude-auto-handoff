@@ -1,5 +1,6 @@
 import type { SessionMessage } from 'claude-code'
 import { renderTemplate, sectionHeadings } from './templates.ts'
+import { HANDOFF_TAG, fileUrl } from './config.ts'
 
 // Brief building.
 // Files, commits, issues and the last real request come from the transcript in code;
@@ -11,7 +12,7 @@ const MAX_MSG_CHARS = 2_000
 const MAX_TRANSCRIPT_CHARS = 150_000
 
 // Harness signals that arrive as user messages but are never the user's words.
-const META_PREFIXES = ['Stop hook feedback', '[Automatic handoff]', '[auto-handoff]', '[Image', '<system-reminder>', '<command-name>', '<local-command']
+const META_PREFIXES = ['Stop hook feedback', '[Automatic handoff]', HANDOFF_TAG, '[Image', '<system-reminder>', '<command-name>', '<local-command']
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 const GIT_COMMIT_OUTPUT = /^\[[\w./-]+(?: \(root-commit\))? ([0-9a-f]{7,})\] (.+)$/m
@@ -36,11 +37,20 @@ export type Facts = {
   lastAssistantMessage?: string
   /** Paths, commands and IDs from recent messages that appear more than once: likely to matter. */
   anchors?: string[]
+  /** The assistant texts before the last one, oldest first, verbatim (long ones cut in the middle). Written by code. */
+  recentAssistant?: string[]
+  /** Files written by Edit/Write since the user's last real message: what the user has not seen yet. */
+  filesSinceUser?: string[]
 }
 
 const LEDGER_MSG_CHARS = 900
 const LEDGER_TOTAL_CHARS = 12_000
 export const LAST_MSG_CHARS = 6_000
+// With the last message, the brief holds the last 10 assistant texts word for word. Tests on 39 real
+// handoffs (2026-11-19): exact facts of the last 30 texts kept 48.5% -> 62.1%, +1,109 tokens median.
+export const RECENT_MSG_COUNT = 9
+const RECENT_MSG_CHARS = 1_500
+const RECENT_TOTAL_CHARS = 9_000
 
 /** Keeps the head and the tail of a long text, saying how much was cut. */
 export function clip(text: string, max: number): string {
@@ -106,13 +116,14 @@ export function extractFacts(messages: readonly SessionMessage[], ignoreFiles?: 
   const commits: string[] = []
   const issues = new Set<string>()
   let lastUserMessage: string | undefined
+  const sinceUser = new Set<string>()
   for (const m of messages) {
     const said = userText(m)
-    if (said) lastUserMessage = said
+    if (said) { lastUserMessage = said; sinceUser.clear() }
     for (const n of `${said ?? (m.role === 'assistant' ? m.text : '')}`.matchAll(/(?<![\w&/])#(\d{2,5})\b/g)) issues.add(`#${n[1]}`)
     for (const t of m.toolUses) {
       const path = t.input.file_path ?? t.input.notebook_path
-      if (EDIT_TOOLS.has(t.tool) && typeof path === 'string' && !t.isError && !ignoreFiles?.test(path)) files.add(path)
+      if (EDIT_TOOLS.has(t.tool) && typeof path === 'string' && !t.isError && !ignoreFiles?.test(path)) { files.add(path); sinceUser.add(path) }
       if (t.tool !== 'Bash' || typeof t.input.command !== 'string' || t.isError) continue
       // git's own "[main abc1234] subject" line is the proof a commit landed; the command is the fallback
       const out = t.text?.match(GIT_COMMIT_OUTPUT)
@@ -120,8 +131,22 @@ export function extractFacts(messages: readonly SessionMessage[], ignoreFiles?: 
       if (subject && !commits.includes(subject)) commits.push(subject)
     }
   }
-  const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant' && m.text.trim())?.text.trim()
+  // The mod's own "[auto-handoff] ... Stopping this turn" line is not what the user was reading.
+  // Walks back from the end: the last assistant text, then the ones before it while they fit the cap.
+  let lastAssistant: string | undefined
+  const recent: string[] = []
+  let recentChars = 0
+  for (let i = messages.length - 1; i >= 0 && recent.length < RECENT_MSG_COUNT; i--) {
+    const m = messages[i]!
+    const text = m.role === 'assistant' ? m.text.trim() : ''
+    if (!text || text.startsWith(HANDOFF_TAG)) continue
+    if (lastAssistant === undefined) { lastAssistant = text; continue }
+    const cut = clip(text, RECENT_MSG_CHARS)
+    if ((recentChars += cut.length) > RECENT_TOTAL_CHARS) break
+    recent.unshift(cut)
+  }
   return {
+    recentAssistant: recent, filesSinceUser: [...sinceUser].slice(-20),
     filesModified: [...files].slice(-20), commits: commits.slice(-10), issues: [...issues].slice(-15), lastUserMessage,
     userLedger: buildUserLedger(messages),
     lastAssistantMessage: lastAssistant ? clip(lastAssistant, LAST_MSG_CHARS) : undefined,
@@ -229,9 +254,22 @@ ${haiku ? 'A model wrote the judgment sections. Code wrote the user messages, th
 export function codeSections(f: Facts, writerText: string | undefined): string {
   const parts: string[] = []
   if (f.userLedger?.length) parts.push(`## User Messages (verbatim, written by code)\nOldest first. This is the record of what the user said and approved. An action is approved only if their words are here.\n\n${f.userLedger.map((t, i) => `${i + 1}. ${t.replaceAll('\n', '\n   ')}`).join('\n')}`)
+  if (f.recentAssistant?.length) parts.push(`## Earlier Assistant Messages (verbatim, written by code)\nThe ${f.recentAssistant.length} assistant texts before the last one, oldest first. Long ones are cut in the middle.\n\n${f.recentAssistant.join('\n\n---\n\n')}`)
   if (f.lastAssistantMessage) parts.push(`## Last Assistant Message (verbatim, written by code)\nThis is what the user was reading when the handoff fired.\n\n${f.lastAssistantMessage}`)
-  const dropped = missingAnchors(f.anchors ?? [], writerText ?? '', ...(f.userLedger ?? []), f.lastAssistantMessage ?? '')
+  const dropped = missingAnchors(f.anchors ?? [], writerText ?? '', ...(f.userLedger ?? []), ...(f.recentAssistant ?? []), f.lastAssistantMessage ?? '')
   if (dropped.length) parts.push(`## Items the writer left out (added by code, unchecked)\nThese paths, commands and names came up more than once in recent messages and are not in the brief above.\n${dropped.map(d => `- \`${d}\``).join('\n')}`)
+  return parts.join('\n\n')
+}
+
+/**
+ * What the seed row shows the user under the handoff line: the last message, which they often had
+ * no time to read (28 of 39 handoffs fired under a second after it, 2026-11-19), and the files
+ * written since they last typed. Copied by code, so nothing is reworded and no model tokens are spent.
+ */
+export function seedTail(f: Facts): string {
+  const parts: string[] = []
+  if (f.lastAssistantMessage) parts.push(`**My last message in the old chat (copied by code, word for word):**\n\n${f.lastAssistantMessage}`)
+  if (f.filesSinceUser?.length) parts.push(`**Files written since your last message:**\n${f.filesSinceUser.map(p => `- [${p.split(/[\\/]/).pop()}](${fileUrl(p)}) \`${p}\``).join('\n')}`)
   return parts.join('\n\n')
 }
 

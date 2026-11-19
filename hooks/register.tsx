@@ -1,11 +1,11 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
-import { COLD_NOTE, assembleBrief, briefPrompt, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock } from './brief.ts'
+import { COLD_NOTE, assembleBrief, briefPrompt, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock, seedTail } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
 import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
-import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
+import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HANDOFF_TAG, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, SEED_TAIL_MARK, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
 import type { Config, TemplateKey } from './config.ts'
 
 // At the token threshold, Haiku writes a handoff brief, the mod runs /clear, then seeds the
@@ -22,7 +22,8 @@ const CHARS_PER_TOKEN = 4
 const LOG = `~/${BRIEF_DIR}/auto-handoff.log`
 
 // problem: why the brief is facts only, when Haiku's summary was unusable.
-type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string }
+// tail: the last assistant message and the files since the user's last message, shown in the seed row.
+type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string; tail?: string }
 
 
 
@@ -308,7 +309,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
       return
     }
     const link = await viewer($, briefDir, pagesDir, sessionId)
-    pending = { oldSession: sessionId, briefPath, tokens, chain, link, problem }
+    pending = { oldSession: sessionId, briefPath, tokens, chain, link, problem, tail: redactSecrets(seedTail(facts)) }
     steps($, [briefStep(problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${sessionId}`, problem ? `clearing-facts-only:${problem}` : 'clearing')
     await log($, `brief written ${briefPath} (${brief.length} chars); queueing /clear`)
@@ -318,7 +319,9 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
       $.clock.after(3_000, () => { seedFresh($).catch(async (err: unknown) => { await log($, `seed fallback error ${String(err)}`) }) })
     }).catch(async (err: unknown) => {
       pending = undefined
-      // fired stays 'clearing', so this session does not try again; it carries on as it is.
+      // A rejected /clear is final: this session carries on as it is. The marker says so, because a
+      // bare 'clearing' with nothing pending now means the clear never finished (see tryHandoff).
+      await $.store.set(`fired:${sessionId}`, 'clear-rejected').catch(() => {})
       failed($, '/clear was rejected', `this session keeps going; the brief is at ${briefPath}`)
       await log($, `clear rejected ${String(err)}`)
     })
@@ -330,6 +333,10 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
   }
 }
 
+const MAX_CLEAR_RETRIES = 2
+const isStaleClearing = (fired: unknown) => typeof fired === 'string' && fired.startsWith('clearing') && !pending && !inFlight
+const clearRetries = async ($: EngineInterface, sessionId: string) => Number(await $.store.get(`retries:${sessionId}`)) || 0
+
 // Shared by turn.complete and turn.step: the fired, kill-switch and loop-guard checks, then
 // the handoff itself. Returns true when a handoff started.
 async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
@@ -337,6 +344,15 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   // Every caller checks inFlight first, so a 'briefing' marker seen here is an orphan: the
   // module reloaded mid-handoff and the brief never landed. Retry instead of going quiet.
   if (fired === 'briefing') await log($, `stale briefing marker session=${sessionId} (mod reloaded mid-handoff); retrying`)
+  else if (isStaleClearing(fired)) {
+    // Every caller checks pending first, so 'clearing' with nothing pending is an orphan: the app quit,
+    // the PC rebooted or the mod reloaded between the brief and the end of /clear. Before 2026-11-19
+    // such a session never handed off again and grew into the engine's own compaction.
+    const tries = await clearRetries($, sessionId)
+    if (tries >= MAX_CLEAR_RETRIES) return false
+    await $.store.set(`retries:${sessionId}`, tries + 1)
+    await log($, `stale clearing marker session=${sessionId} (/clear never finished: restart or reload); retry ${tries + 1} of ${MAX_CLEAR_RETRIES}`)
+  }
   else if (fired) return false
 
   const pane = await paneVar($)
@@ -408,6 +424,7 @@ async function paneVar($: EngineInterface): Promise<string | undefined> {
 async function canHandOff($: EngineInterface, sessionId: string): Promise<boolean> {
   if (unattended >= cfg.maxUnattended || await paneVar($)) return false
   const fired = await $.store.get(`fired:${sessionId}`)
+  if (isStaleClearing(fired)) return await clearRetries($, sessionId) < MAX_CLEAR_RETRIES
   return !fired || fired === 'briefing'
 }
 
@@ -568,8 +585,8 @@ export const register: Register = (on, options) => {
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
           const crossed = tokens !== undefined && projected >= threshold
           return { deny: crossed
-            ? `[auto-handoff] Not run: the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call. Make no more tool calls.`
-            : `[auto-handoff] Not run: a handoff is already under way (context ${k(projected)}, line ${k(threshold)} not crossed). The fresh session will redo this call. Make no more tool calls.` }
+            ? `${HANDOFF_TAG} Not run: the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call. Make no more tool calls.`
+            : `${HANDOFF_TAG} Not run: a handoff is already under way (context ${k(projected)}, line ${k(threshold)} not crossed). The fresh session will redo this call. Make no more tool calls.` }
         }
       } catch (err) {
         await log($, `tool.call gate error ${String(err)}`)
@@ -599,7 +616,7 @@ export const register: Register = (on, options) => {
             const why = projected >= threshold
               ? `The next request would carry about ${Math.round(projected / 1000)}k tokens (threshold ${Math.round(threshold / 1000)}k).`
               : `A tool call was refused at the handoff threshold (${Math.round(threshold / 1000)}k).`
-            yield { kind: 'text', index: 0, text: `[auto-handoff] ${why} Stopping this turn to hand off to a fresh session.` }
+            yield { kind: 'text', index: 0, text: `${HANDOFF_TAG} ${why} Stopping this turn to hand off to a fresh session.` }
             yield { kind: 'stop', stopReason: 'end_turn', usage: null }
             return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
           }
@@ -716,7 +733,7 @@ async function seedFresh($: EngineInterface): Promise<void> {
     }
     // One line on screen; the model reads the brief from disk. A full brief as the
     // seed showed up as a wall of text the person never wrote.
-    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Start your first reply with the opening block that section describes; its first line is "↪ Handoff from session ${short(p.oldSession)}".`
+    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Start your first reply with the opening block that section describes; its first line is "↪ Handoff from session ${short(p.oldSession)}".${p.tail ? ` The text under the line below is shown to the user by code: your last message in the old chat and the files you wrote since their last message. Do not repeat it in your reply.${SEED_TAIL_MARK}${p.tail}` : ''}`
     $.prompt.submit({ text }).catch((err: unknown) => {
       handedFrom = undefined
       failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)

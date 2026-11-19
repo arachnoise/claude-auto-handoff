@@ -8,7 +8,7 @@ This turn was triggered by the system, not by a user. The user was reading the p
 **Opening block.** This is the only rule for how your first reply starts. It wins over any other style rule for this one reply. Write these lines, in this order, and nothing before them:
 
 1. `↪ Handoff from session <id>` (the id from the seed line)
-2. `Previous message:` and then the "Last Assistant Message" section from this brief. Copy it word for word if it is under 1,500 characters. If it is longer, write a digest of at most 120 words that keeps every number, path and question in it.
+2. `Previous message: shown above.` Do not copy or sum up the previous message: the handoff row above your reply already shows it word for word, with the files written since the user's last message. If the seed has no such text, copy the "Last Assistant Message" section from this brief word for word instead.
 3. `Last time:` what was done, in at most 2 lines.
 4. `Next:` the one step you take now, in 1 line.
 5. `Waiting on you:` up to 5 items that only the user can do, each with the date it was asked, or "nothing".

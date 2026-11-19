@@ -3,6 +3,8 @@
 // share a chain id or a from/to link are one run of handoffs, and every page in a run lists all of them.
 // The page renders the brief's markdown in the browser from a CDN, so the mod ships no packages.
 
+import { fileUrl } from './config.ts'
+
 export type Header = { from?: string; to?: string; chain?: string; depth?: string; tokens?: string; at?: string; cwd?: string; viewer?: string }
 export type Entry = { id: string; header: Header; body: string }
 
@@ -49,9 +51,7 @@ export function chainOf(entries: readonly Entry[], id: string): Entry[] {
  * uses the session id's first 8 characters, short enough to stay on one line on a phone. */
 export function viewerLink(serve: { host: string; port: string } | undefined, pagesDir: string, sessionId: string): string {
   if (serve) return `http://${serve.host}:${serve.port}/${sessionId.slice(0, 8)}`
-  // A Windows path (C:\Users\x) becomes file:///C:/Users/x; a POSIX path passes through.
-  const dir = pagesDir.replace(/\\/g, '/').replace(/^(?=[A-Za-z]:)/, '/')
-  return `file://${dir}/${sessionId}.html`
+  return fileUrl(`${pagesDir}/${sessionId}.html`)
 }
 
 // Sections meant for the fresh session, not for a person reading the page.

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { buildUserLedger, clip, codeSections, collectAnchors, extractFacts, extractNotesBlock, missingAnchors, replaceNotesBlock } from '../hooks/brief.ts'
+import { buildUserLedger, clip, codeSections, collectAnchors, extractFacts, extractNotesBlock, missingAnchors, replaceNotesBlock, seedTail } from '../hooks/brief.ts'
 
 const msg = (role: 'user' | 'assistant', text: string) => ({ role, text, toolUses: [] }) as never
 
@@ -51,6 +51,50 @@ describe('code sections', () => {
     expect(f.userLedger).toEqual(['go', 'open `a/b.c`'])
     expect(f.lastAssistantMessage).toBe('last')
     expect(f.anchors).toEqual(['a/b.c'])
+  })
+})
+
+describe('step A: earlier assistant texts and the seed tail', () => {
+  const wrote = (text: string, ...paths: string[]) => ({ role: 'assistant', text, toolUses: paths.map(file_path => ({ tool_use_id: 'e', tool: 'Edit', input: { file_path } })) }) as never
+  test('extractFacts keeps the 9 texts before the last one, oldest first', () => {
+    const f = extractFacts([msg('user', 'go'), ...Array.from({ length: 14 }, (_, i) => msg('assistant', `text ${i}`))])
+    expect(f.lastAssistantMessage).toBe('text 13')
+    expect(f.recentAssistant).toEqual(Array.from({ length: 9 }, (_, i) => `text ${i + 4}`))
+  })
+  test('long texts are cut in the middle, and over the total cap the oldest go', () => {
+    const f = extractFacts([msg('user', 'go'), ...Array.from({ length: 10 }, (_, i) => msg('assistant', `HEAD${i} ` + 'z'.repeat(3000) + ` TAIL${i}`))])
+    const recent = f.recentAssistant ?? []
+    expect(recent.length).toBeGreaterThan(0)
+    expect(recent.length).toBeLessThan(9)
+    expect(recent.join('').length).toBeLessThanOrEqual(9_000)
+    expect(recent.at(-1)).toContain('HEAD8')
+    expect(recent.at(-1)).toContain('TAIL8')
+    expect(recent.at(-1)).toContain('chars cut')
+  })
+  test("the mod's own stop line is never the last message", () => {
+    const f = extractFacts([msg('user', 'go'), msg('assistant', 'real answer'), msg('assistant', '[auto-handoff] A tool call was refused at the handoff threshold (280k). Stopping this turn to hand off to a fresh session.')])
+    expect(f.lastAssistantMessage).toBe('real answer')
+    expect(f.recentAssistant).toEqual([])
+  })
+  test('filesSinceUser holds only the files written after the last real user message', () => {
+    const f = extractFacts([msg('user', 'go'), wrote('one', 'a.md'), msg('user', 'next'), wrote('two', 'b.md', 'c.md'), msg('user', '[auto-handoff] seed'), wrote('three', 'd.md')])
+    expect(f.filesSinceUser).toEqual(['b.md', 'c.md', 'd.md'])
+    expect(f.filesModified).toEqual(['a.md', 'b.md', 'c.md', 'd.md'])
+  })
+  test('codeSections puts the earlier texts before the last message; an anchor found there is not "left out"', () => {
+    const f = { filesModified: [], commits: [], issues: [], recentAssistant: ['first `keep.me/now.ts`', 'second'], lastAssistantMessage: 'last words', anchors: ['keep.me/now.ts', 'gone/away.ts'] }
+    const out = codeSections(f, 'brief text')
+    expect(out).toContain('## Earlier Assistant Messages (verbatim, written by code)\nThe 2 assistant texts before the last one')
+    expect(out.indexOf('## Earlier Assistant Messages')).toBeLessThan(out.indexOf('## Last Assistant Message'))
+    expect(out).toContain('- `gone/away.ts`')
+    expect(out).not.toContain('- `keep.me/now.ts`')
+  })
+  test('seedTail copies the last message and links the files; empty facts give an empty tail', () => {
+    const out = seedTail({ filesModified: [], commits: [], issues: [], lastAssistantMessage: 'Done. 3 of 5 pass.', filesSinceUser: ['C:\\Work\\Homelab Workspace\\drafts\\report.md'] })
+    expect(out).toContain('word for word):**\n\nDone. 3 of 5 pass.')
+    expect(out).toContain('- [report.md](file:///C:/Work/Homelab%20Workspace/drafts/report.md) `C:\\Work\\Homelab Workspace\\drafts\\report.md`')
+    expect(seedTail({ filesModified: [], commits: [], issues: [], lastAssistantMessage: 'only text' })).not.toContain('Files written')
+    expect(seedTail({ filesModified: [], commits: [], issues: [] })).toBe('')
   })
 })
 
