@@ -55,6 +55,7 @@ Every setting is a row in `/config` under auto-handoff. They're stored in `~/.cl
 | `moveOnNextMessage` | `false` | On: at the threshold the brief is written and the chat stays. Your next message is held, the chat is cleared, and the message goes into the fresh chat with the brief. A chat idle over an hour moves the same way. A job that runs 30k past the threshold still hands off at once |
 | `briefTemplate` | `~/.claude/auto-handoff/brief.md` | Your copy of the sections Haiku writes |
 | `instructionsTemplate` | `~/.claude/auto-handoff/instructions.md` | Your copy of what the fresh session is told to do |
+| `notesFile` | blank | A file with `<!-- auto-handoff:start -->` and `<!-- auto-handoff:end -->` markers. After each handoff the mod writes a short State/Next/Open/Files block between them. No markers, no write |
 | `ignoreFiles` | blank | Regex for edited files to leave out of the brief, such as caches or synced state |
 | `viewer` | `tailscale:3846` | Where to serve the brief pages, as `host:port`. `tailscale` as the host means this machine's Tailscale IP, or `127.0.0.1` when Tailscale isn't set up. Leave blank for no server; the link is then the local file |
 

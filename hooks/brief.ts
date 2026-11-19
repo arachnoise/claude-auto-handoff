@@ -112,8 +112,12 @@ export function carriedOf(text: string): string | undefined {
   return text.slice(a + CARRIED_OPEN.length, b < 0 ? undefined : b).trim() || undefined
 }
 
+// Claude Code shows a mod's prompt to the model as "The <mod> plugin sent a message:\n<text>".
+// The seed under that line is still the mod's own, not something the user typed.
+const PLUGIN_WRAP = /^The \S+ plugin sent a message:\s*/
 function isMeta(text: string): boolean {
-  return META_PREFIXES.some(p => text.startsWith(p))
+  const own = text.replace(PLUGIN_WRAP, '')
+  return META_PREFIXES.some(p => own.startsWith(p))
 }
 
 function commitSubject(command: string): string | undefined {

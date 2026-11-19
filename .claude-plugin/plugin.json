@@ -45,6 +45,12 @@
       "description": "Where the mod serves a readable page for each brief, as host:port. \"tailscale\" as the host means this machine's Tailscale IP, so only your tailnet can open it; without Tailscale it serves on 127.0.0.1. Leave blank for no server; the link is then the local file.",
       "default": "tailscale:3846"
     },
+    "notesFile": {
+      "type": "string",
+      "title": "Notes file",
+      "description": "A file with <!-- auto-handoff:start --> and <!-- auto-handoff:end --> markers. After each handoff the mod writes a short State/Next/Open/Files block between them. No markers, no write. Leave blank for none.",
+      "default": ""
+    },
     "moveOnNextMessage": {
       "type": "boolean",
       "title": "Move on your next message",

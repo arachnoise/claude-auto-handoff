@@ -338,6 +338,11 @@ describe('carried message in the brief', () => {
     expect(carriedOf(seed)).toBe('Yes, delete it')
     expect(userText(msg('user', seed))).toBe('Yes, delete it')
     expect(userText(msg('user', '[auto-handoff] ↪ Handoff from session abc. The previous session hit its context limit.'))).toBeUndefined()
+    // The plain seed as the transcript holds it: wrapped by Claude Code, still not the user's.
+    const wrapped = 'The auto-handoff plugin sent a message:\n[auto-handoff] ↪ Handoff from session abc. The previous session hit its context limit.\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns.'
+    expect(userText(msg('user', wrapped))).toBeUndefined()
+    expect(extractFacts([msg('user', wrapped), msg('assistant', 'Done.')]).userLedger ?? []).toEqual([])
+    expect(userText(msg('user', 'The plugin sent a message: is that normal?'))).toBe('The plugin sent a message: is that normal?')
     expect(carriedOf('I typed **Your message (carried over, word for word):**\n\nmyself')).toBeUndefined()
     const facts = extractFacts([msg('user', seed), msg('assistant', 'Deleted.')])
     expect(facts.lastUserMessage).toBe('Yes, delete it')
