@@ -52,6 +52,7 @@ Every setting is a row in `/config` under auto-handoff. They're stored in `~/.cl
 |---|---|---|
 | `threshold` | `160000` | Context tokens that trigger a handoff. Sized for a 200k window: it leaves room for the brief and the turn in flight. A seeded session hands off no sooner than 40k past its own starting size, whatever this says; set it lower than that and the panel tells you where the line actually is |
 | `maxConsecutiveHandoffs` | `2` | Handoffs allowed before you type a prompt; past this, the mod pauses until you do |
+| `moveOnNextMessage` | `false` | On: at the threshold the brief is written and the chat stays. Your next message is held, the chat is cleared, and the message goes into the fresh chat with the brief. A chat idle over an hour moves the same way. A job that runs 30k past the threshold still hands off at once |
 | `briefTemplate` | `~/.claude/auto-handoff/brief.md` | Your copy of the sections Haiku writes |
 | `instructionsTemplate` | `~/.claude/auto-handoff/instructions.md` | Your copy of what the fresh session is told to do |
 | `ignoreFiles` | blank | Regex for edited files to leave out of the brief, such as caches or synced state |

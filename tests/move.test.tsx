@@ -1,0 +1,346 @@
+import { describe, expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+import type { On, SessionMessage } from 'claude-code'
+import { CARRIED_CLOSE, CARRIED_NOTE, CARRIED_OPEN, carriedOf, carryBrief, extractFacts, userText } from '../hooks/brief.ts'
+import { parseConfig } from '../hooks/config.ts'
+
+// Step D (2026-11-19): moveOnNextMessage. The brief is written at the soft line and the chat stays;
+// the user's next message is held, the chat is cleared, and the message goes into the fresh chat.
+
+declare const setTimeout: (fn: (...args: never[]) => void, ms: number) => unknown
+type T$ = Parameters<TestBody>[0]
+
+const ON = { options: { moveOnNextMessage: true } }
+const DIR = '/home/test/.claude/state/auto-handoff'
+const BRIEF = `${DIR}/old-session.md`
+const LOG_FILE = `${DIR}/auto-handoff.log`
+const INSTRUCTIONS = '## Instructions\n\nThis turn was triggered by the system, not by a user.\n'
+const TEMPLATE = 'Write a handoff brief.\n\n## Next Step\nThe next action.\n'
+const TURN = { answer: 'ok', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' } as const
+const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const msg = (role: 'user' | 'assistant', text: string, toolUses: SessionMessage['toolUses'] = []): SessionMessage => ({ role, text, toolUses })
+const CHAT: SessionMessage[] = [msg('user', 'please refactor the parser'), msg('assistant', 'Done. Shall I also delete the old parser file?')]
+const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
+const typed = (text: string, kind = 'composer', more: Record<string, unknown> = {}) => ({ text, origin: { kind }, ...more }) as never
+const waitRecord = (count = 2) => ({ briefPath: BRIEF, tokens: 165_000, chain: 'old-session', count, at: 1 })
+
+type Calls = { cleared: number; beneath: { text: string; origin?: unknown }[]; written: Record<string, string>; completes: number; toasts: string[]; tokens: number; store: Record<string, unknown>; messages: SessionMessage[]; ran: number; release: () => void }
+let clock: ReturnType<typeof mock.clock>
+
+// The engine beneath the mod, answered from memory. slowBrief: the writer model waits for calls.release().
+function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>; files?: Record<string, string>; rejectClear?: boolean; env?: Record<string, string>; slowBrief?: boolean; blockBeneath?: string }): Calls {
+  let release = () => {}
+  const gate = opts.slowBrief ? new Promise<void>(r => { release = r }) : Promise.resolve()
+  const calls: Calls = { cleared: 0, beneath: [], written: { ...(opts.files ?? {}) }, completes: 0, toasts: [], tokens: opts.tokens, store: { ...(opts.store ?? {}) }, messages: [...CHAT], ran: 0, release }
+  let sessionId = 'old-session'
+  mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
+  clock = mock.clock(on)
+  on('store.get', async (_$, e) => ({ value: calls.store[e.key] }))
+  on('store.set', async (_$, e) => { calls.store[e.key] = JSON.parse(JSON.stringify(e.value)); return { value: undefined } })
+  on('store.delete', async (_$, e) => { delete calls.store[e.key]; return { value: undefined } })
+  on('session.surfaces', async () => ({ value: ['terminal'] }))
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => { const { Box } = $.ui.resolve(e); return <Box /> })
+  on('turn.complete', async () => ({ text: 'ok' }))
+  on('session.usage', async () => ({ value: { startedAt: 0, context: { tokens: calls.tokens, window: 400_000 }, rateLimits: [] } }))
+  on('session.id', async () => ({ value: sessionId }))
+  on('session.cwd', async () => ({ value: '/home/test/proj' }))
+  on('session.messages', async () => ({ value: calls.messages }))
+  on('fs.read', async (_$, e) => {
+    const path = posix(e.path)
+    const text = calls.written[path]
+    if (text === undefined && path.endsWith('/templates/brief.md')) return { value: TEMPLATE }
+    if (text === undefined && path.endsWith('/templates/instructions.md')) return { value: INSTRUCTIONS }
+    if (text === undefined) throw new Error(`ENOENT ${e.path}`)
+    return { value: text }
+  })
+  on('fs.write', async (_$, e) => { calls.written[posix(e.path)] = e.text; return { value: undefined } })
+  on('fs.list', async (_$, e) => {
+    const dir = posix(e.path)
+    return { value: Object.keys(calls.written).filter(p => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/')).map(p => ({ name: p.slice(dir.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })) }
+  })
+  on('process.run', async () => { throw new Error('ENOENT sh') }) // as on Windows: the log goes through fs.write
+  on('model.complete', async () => {
+    calls.completes++
+    await gate
+    return { value: { isAnswered: true, text: '## Next Step\nFinish the parser refactor.', usage: USAGE } }
+  })
+  on('ui.toast', async (_$, e) => { calls.toasts.push(e.text); return { value: undefined } })
+  on('command.run', async () => {
+    if (opts.rejectClear) throw new Error('$.command.run is not available in this mode')
+    calls.cleared++
+    sessionId = `new-session-${calls.cleared}`
+    return {}
+  })
+  on('prompt.submit', async (_$, e) => {
+    calls.beneath.push({ text: e.text, origin: e.origin })
+    return opts.blockBeneath ? { drop: opts.blockBeneath } : { text: e.text }
+  })
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'stop', stopReason: 'tool_use', usage: null }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage: null }
+  })
+  on('tool.call', async () => (calls.ran++, { result: { content: '' }, text: '' }))
+  return calls
+}
+
+async function settle(check: () => boolean) {
+  for (let i = 0; i < 80 && !check(); i++) await new Promise(r => setTimeout(r, 10))
+}
+const logOf = (calls: Calls) => calls.written[LOG_FILE] ?? ''
+// The soft line with the option on: the turn ends past the threshold and the brief lands.
+async function toWaiting($: T$, calls: Calls) {
+  await $.turn.complete(TURN)
+  await settle(() => calls.store['fired:old-session'] === 'waiting')
+}
+// From the drop to the seed: the move's timer, /clear, the 3 s grace, the seed.
+async function toSeed(calls: Calls, seeds = 1) {
+  await clock.advance(200)
+  await settle(() => calls.cleared > 0)
+  await clock.advance(3_000)
+  await settle(() => calls.beneath.length >= seeds)
+}
+
+describe('move on the next message', () => {
+  test('the option is off unless it is plainly on', async () => {
+    expect(parseConfig({}).moveOnNextMessage).toBe(false)
+    expect(parseConfig({ moveOnNextMessage: 'yes' }).moveOnNextMessage).toBe(false)
+    expect(parseConfig({ moveOnNextMessage: true }).moveOnNextMessage).toBe(true)
+    expect(parseConfig({ moveOnNextMessage: 'on' }).moveOnNextMessage).toBe(true)
+  })
+
+  test('off: a waiting record in the store changes nothing, the message goes in', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, store: { 'wait:old-session': waitRecord(), 'fired:old-session': 'waiting' }, files: { [BRIEF]: INSTRUCTIONS } })
+    const r = await $.prompt.submit(typed('Go'))
+    expect(r.drop).toBeUndefined()
+    await clock.advance(5_000)
+    await settle(() => false)
+    expect(calls.beneath.map(b => b.text)).toEqual(['Go'])
+    expect(calls.cleared).toBe(0)
+  })
+
+  test('on: at the soft line the brief is written and the chat stays', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    expect(calls.completes).toBe(1)
+    expect(calls.written[BRIEF]).toContain('Finish the parser refactor')
+    expect(calls.written[`${DIR}/ready-old-session.txt`]).toBe(BRIEF) // the cold guard's pointer
+    expect(calls.store['fired:old-session']).toBe('waiting')
+    expect(calls.store['wait:old-session']).toMatchObject({ briefPath: BRIEF, tokens: 165_000, count: 2 })
+    expect(logOf(calls)).toContain("waiting for the user's next message")
+    await clock.advance(10_000)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+    expect(calls.beneath.length).toBe(0)
+    // A later turn (a task notification, a wake-up) writes no second brief.
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.completes).toBe(1)
+  })
+
+  test('on: the next typed message is held, the chat is cleared, and the message goes into the fresh chat', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    const r = await $.prompt.submit(typed('Yes, delete it'))
+    expect(r.drop).toContain('your message is held')
+    expect(calls.store['held:old-session']).toMatchObject({ text: 'Yes, delete it' }) // on disk before anything moves
+    expect(calls.cleared).toBe(0) // /clear cannot run inside the hook: it waits for the timer
+    await toSeed(calls)
+    expect(calls.cleared).toBe(1)
+    // The held message never reached what is beneath (the cold guard); only the carried seed did.
+    expect(calls.beneath.length).toBe(1)
+    const seed = calls.beneath[0]!
+    expect(seed.text.startsWith('[auto-handoff] ↪ Handoff from session old-sess.')).toBe(true)
+    expect(seed.text).toContain(`${CARRIED_OPEN}Yes, delete it${CARRIED_CLOSE}`)
+    expect(seed.text).toContain('Shall I also delete the old parser file?') // the last message, word for word
+    expect(seed.origin).toMatchObject({ kind: 'plugin', asUser: true })
+    const brief = calls.written[BRIEF]!
+    expect(brief).toContain(CARRIED_NOTE)
+    expect(brief).toContain('## Carried Message from the User (verbatim, written by code)')
+    expect(brief.trimEnd().endsWith('Yes, delete it')).toBe(true)
+    expect(brief).toContain('to: new-session-1')
+    expect(calls.store['fired:old-session']).toBe('seeded:new-session-1')
+    expect(calls.store['held:old-session']).toBeUndefined()
+    expect(calls.store['wait:old-session']).toBeUndefined()
+  })
+
+  test('a task notification, a slash command and a message with an image are never held', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    expect((await $.prompt.submit(typed('task done', 'task-notification'))).drop).toBeUndefined()
+    expect((await $.prompt.submit(typed('/status', 'composer', { command: { name: 'status' } }))).drop).toBeUndefined()
+    expect((await $.prompt.submit(typed('look at this', 'composer', { attachments: [{ kind: 'image', id: 'a' }] }))).drop).toBeUndefined()
+    await clock.advance(5_000)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+    expect(calls.beneath.length).toBe(3)
+    expect(calls.store['wait:old-session']).toBeDefined() // the next plain message still moves the chat
+  })
+
+  test('work that landed after the brief is added at the move', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    calls.messages.push(msg('user', '<task-notification>backup finished</task-notification>'), msg('assistant', 'The backup finished: 42 files copied.'))
+    await $.prompt.submit(typed('ok, next'))
+    await toSeed(calls)
+    const brief = calls.written[BRIEF]!
+    expect(brief).toContain('## After the Brief (written by code)')
+    expect(brief).toContain('These 2 transcript entries are newer than the brief')
+    expect(brief).toContain('42 files copied')
+    expect(brief.indexOf('## After the Brief')).toBeLessThan(brief.indexOf('## Carried Message from the User'))
+    // The seed row shows the newest last message, not the one the brief saw.
+    expect(calls.beneath[0]!.text).toContain('42 files copied')
+  })
+
+  test('a restart between the drop and the seed loses nothing: the earlier message goes first', ON, async ($, on) => {
+    // What a reboot leaves: the brief, the waiting record, the held text and a stale clearing marker. No module state.
+    const calls = engine(on, { tokens: 165_000, files: { [BRIEF]: `${INSTRUCTIONS}\n## Next Step\nFinish.` },
+      store: { 'wait:old-session': waitRecord(), 'fired:old-session': 'clearing', 'held:old-session': { text: 'first message', at: 1 } } })
+    const r = await $.prompt.submit(typed('are you there?'))
+    expect(r.drop).toContain('your message is held')
+    await toSeed(calls)
+    expect(calls.beneath[0]!.text).toContain(`${CARRIED_OPEN}first message\n\nare you there?${CARRIED_CLOSE}`)
+    expect(calls.store['held:old-session']).toBeUndefined()
+  })
+
+  test('a second message typed during the move joins the first', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    await $.prompt.submit(typed('one'))
+    const r = await $.prompt.submit(typed('two'))
+    expect(r.drop).toContain('already held')
+    await toSeed(calls)
+    expect(calls.beneath.length).toBe(1)
+    expect(calls.beneath[0]!.text).toContain(`${CARRIED_OPEN}one\n\ntwo${CARRIED_CLOSE}`)
+  })
+
+  test('when /clear is refused the held message goes into the old chat', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, rejectClear: true })
+    await toWaiting($, calls)
+    await $.prompt.submit(typed('Go'))
+    await clock.advance(200)
+    await settle(() => calls.beneath.length > 0)
+    expect(calls.beneath).toEqual([{ text: 'Go', origin: expect.objectContaining({ kind: 'plugin', asUser: true }) }])
+    expect(logOf(calls)).toContain('move failed session=old-session')
+    expect(calls.store['fired:old-session']).toBe('clear-rejected')
+    expect(calls.store['wait:old-session']).toBeUndefined()
+    expect(calls.store['held:old-session']).toBeUndefined()
+    // The chat carries on: the next message is not held again.
+    expect((await $.prompt.submit(typed('and now?'))).drop).toBeUndefined()
+  })
+
+  test('when the fallback is blocked too, the user is told to send the message again', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, rejectClear: true, blockBeneath: 'COLD CACHE' })
+    await toWaiting($, calls)
+    await $.prompt.submit(typed('Go'))
+    await clock.advance(200)
+    await settle(() => calls.toasts.some(t => t.includes('was not delivered')))
+    expect(calls.toasts.some(t => t.includes('was not delivered'))).toBe(true)
+    expect(calls.store['held:old-session']).toMatchObject({ text: 'Go' }) // still on disk
+  })
+
+  test('a cold chat with no brief (the PC slept through the timer) gets its brief at the move', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 130_000, store: { 'seen:old-session': Date.now() - 2 * 3_600_000 } })
+    const r = await $.prompt.submit(typed('back again'))
+    expect(r.drop).toContain('your message is held')
+    await clock.advance(200)
+    await settle(() => calls.cleared > 0)
+    expect(calls.completes).toBe(1) // the brief, written now
+    await clock.advance(3_000)
+    await settle(() => calls.beneath.length > 0)
+    expect(calls.beneath[0]!.text).toContain(`${CARRIED_OPEN}back again${CARRIED_CLOSE}`)
+    expect(calls.written[BRIEF]).toContain(CARRIED_NOTE)
+  })
+
+  test('a warm chat, a small chat and a chat the mod has finished with are not moved', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 130_000, store: { 'seen:old-session': Date.now() - 10 * 60_000 } })
+    expect((await $.prompt.submit(typed('warm'))).drop).toBeUndefined()
+    calls.store['seen:old-session'] = Date.now() - 2 * 3_600_000
+    calls.tokens = 90_000
+    expect((await $.prompt.submit(typed('small'))).drop).toBeUndefined()
+    calls.tokens = 130_000
+    calls.store['fired:old-session'] = 'clear-rejected'
+    expect((await $.prompt.submit(typed('finished'))).drop).toBeUndefined()
+    expect(calls.cleared).toBe(0)
+  })
+
+  test('a turn that ends under the threshold records when the chat was last busy', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 130_000 })
+    const before = Date.now()
+    await $.turn.complete(TURN)
+    expect(Number(calls.store['seen:old-session'])).toBeGreaterThanOrEqual(before)
+  })
+
+  test('the kill switch wins: nothing is held', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, env: { AUTO_HANDOFF_DISABLE: '1' }, store: { 'wait:old-session': waitRecord() }, files: { [BRIEF]: INSTRUCTIONS } })
+    expect((await $.prompt.submit(typed('Go'))).drop).toBeUndefined()
+    expect(calls.cleared).toBe(0)
+  })
+
+  test('the hard line still hands off at once while the chat waits', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    calls.tokens = 200_000 // a long job started by a notification: 30k past the 160k line
+    const chunks: { kind: string; text?: string }[] = []
+    for await (const c of $.turn.step({ turnId: 't2', index: 1, model: 'claude-fable-5-2', messageCount: 10 })) chunks.push(c)
+    expect(chunks.some(c => c.text?.includes('Stopping this turn to hand off'))).toBe(true)
+    await settle(() => calls.cleared > 0)
+    expect(calls.cleared).toBe(1)
+    expect(calls.store['wait:old-session']).toBeUndefined()
+    await clock.advance(3_000)
+    await settle(() => calls.beneath.length > 0)
+    expect(calls.beneath[0]!.text).toContain('The previous session hit its context limit') // the plain seed, no carried message
+  })
+
+  test('while the waiting brief is written, tool calls run and a typed message waits for the brief', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, slowBrief: true })
+    await $.turn.complete(TURN)
+    await settle(() => calls.completes > 0)
+    // No /clear follows this brief, so the gate must not tell the model that a handoff is under way.
+    await $.tool.call({ tool: 'Read', file_path: '/x.txt' } as never)
+    expect(calls.ran).toBe(1)
+    const r = await $.prompt.submit(typed('quick question'))
+    expect(r.drop).toContain('your message is held')
+    await clock.advance(200)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0) // the move waits for the brief
+    calls.release()
+    await settle(() => calls.cleared > 0)
+    await clock.advance(3_000)
+    await settle(() => calls.beneath.length > 0)
+    expect(calls.beneath[0]!.text).toContain(`${CARRIED_OPEN}quick question${CARRIED_CLOSE}`)
+    expect(calls.written[BRIEF]).toContain('Finish the parser refactor')
+  })
+})
+
+describe('carried message in the brief', () => {
+  test('carryBrief puts the note under the Instructions heading and the message last', () => {
+    const out = carryBrief(`${INSTRUCTIONS}\n## Next Step\nFinish.`, 'Go', CHAT, 2)
+    expect(out.startsWith(`## Instructions\n\n${CARRIED_NOTE}\n\nThis turn was triggered by the system`)).toBe(true)
+    expect(out).not.toContain('## After the Brief')
+    expect(out.endsWith('\n\nGo')).toBe(true)
+  })
+
+  test('carryBrief run twice keeps one note and one message', () => {
+    const once = carryBrief(`${INSTRUCTIONS}\n## Next Step\nFinish.`, 'first', CHAT, 1)
+    const twice = carryBrief(once, 'first\n\nsecond', CHAT, 1)
+    expect(twice.split(CARRIED_NOTE).length).toBe(2)
+    expect(twice.split('## Carried Message from the User').length).toBe(2)
+    expect(twice.split('## After the Brief').length).toBe(2)
+    expect(twice.endsWith('first\n\nsecond')).toBe(true)
+  })
+
+  test('a brief with no Instructions heading still gets the note first', () => {
+    expect(carryBrief('## Next Step\nFinish.', 'Go', CHAT, 2).startsWith(`## Instructions\n\n${CARRIED_NOTE}`)).toBe(true)
+  })
+
+  test('in the fresh chat, the carried seed counts as the user\'s message, not as a harness signal', () => {
+    const seed = `[auto-handoff] ↪ Handoff from session abc. Read the brief.\n\n---\n\n${CARRIED_OPEN}Yes, delete it${CARRIED_CLOSE}\n\n---\n\n**My last message in the old chat (copied by code, word for word):**\n\nShall I delete it?`
+    expect(carriedOf(seed)).toBe('Yes, delete it')
+    expect(userText(msg('user', seed))).toBe('Yes, delete it')
+    expect(userText(msg('user', '[auto-handoff] ↪ Handoff from session abc. The previous session hit its context limit.'))).toBeUndefined()
+    expect(carriedOf('I typed **Your message (carried over, word for word):**\n\nmyself')).toBeUndefined()
+    const facts = extractFacts([msg('user', seed), msg('assistant', 'Deleted.')])
+    expect(facts.lastUserMessage).toBe('Yes, delete it')
+    expect(facts.userLedger).toEqual(['Yes, delete it'])
+  })
+})

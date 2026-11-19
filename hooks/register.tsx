@@ -1,11 +1,11 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
-import { COLD_NOTE, assembleBrief, briefPrompt, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock, seedTail } from './brief.ts'
+import { CARRIED_CLOSE, CARRIED_OPEN, COLD_NOTE, assembleBrief, briefPrompt, carryBrief, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock, seedTail } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
 import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
-import { BRIEF_DIR, BRIEF_MODEL, DEFAULTS, FIRST_WRITER_MODEL, HANDOFF_TAG, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, SEED_TAIL_MARK, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
+import { BRIEF_DIR, BRIEF_MODEL, COLD_AFTER_MS, DEFAULTS, FIRST_WRITER_MODEL, HANDOFF_TAG, HARD_MARGIN, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, MOVE_DELAY_MS, PRE_EXPIRY_AFTER_MS, PRE_EXPIRY_MIN_TOKENS, SEED_PREFIX, SEED_TAIL_MARK, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
 import type { Config, TemplateKey } from './config.ts'
 
 // At the token threshold, Haiku writes a handoff brief, the mod runs /clear, then seeds the
@@ -23,13 +23,22 @@ const LOG = `~/${BRIEF_DIR}/auto-handoff.log`
 
 // problem: why the brief is facts only, when Haiku's summary was unusable.
 // tail: the last assistant message and the files since the user's last message, shown in the seed row.
-type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string; tail?: string }
+// carried: the user's message that started the move (moveOnNextMessage); the seed then holds it.
+type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string; tail?: string; carried?: string }
+// Move on the next message. 'clear': brief, /clear, seed (the hard line, or the option off).
+// 'cold': the pre-expiry brief. 'wait': the soft-line brief with the option on. The last two leave the chat as it is.
+type Mode = 'clear' | 'cold' | 'wait'
+// Kept in the store as wait:<session>, so a restart does not lose it: the brief is written and the
+// user's next message moves the chat. count: transcript entries the brief saw; newer ones are added at the move.
+type Wait = { briefPath: string; tokens: number; chain: string; problem?: string; count: number; at: number }
 
 
 
 // Module variables survive /clear; $.state does not.
 let pending: Pending | undefined
-let inFlight = false
+// 'quiet': a brief is being written for a chat that stays as it is (wait, cold). No /clear follows,
+// so the tool gate must not tell the model that a handoff is under way (see busy).
+let inFlight: false | 'brief' | 'quiet' = false
 let seededSession: string | undefined
 let floor: number | undefined
 let unattended = 0 // handoffs since the user last typed a prompt
@@ -53,6 +62,12 @@ let gated: string | undefined
 // Set once the startup chores ran, on the first prompt. The mod has no classic.SessionStart hook:
 // cc-plugin-sec-default skips it for installed mods (from 2026-10-10) and prints a notice each session.
 let startedUp = false
+// The message being moved, from the drop to the seed. Its text is also in the store as held:<session>,
+// written before anything else: a restart between the drop and the seed must not lose what the user typed.
+let moving: { sessionId: string; text: string; tokens: number } | undefined
+// The soft-line brief while it is being written with the option on. A message typed meanwhile waits for it.
+let waitBrief: Promise<void> | undefined
+const busy = () => inFlight === 'brief' || !!pending
 
 // Windows sets USERPROFILE, not HOME. With HOME unset, every path built on it began with
 // "undefined/", which $.fs resolves under the session's working directory: briefs, templates
@@ -223,8 +238,10 @@ async function storedLineage($: EngineInterface, sessionId: string): Promise<Lin
 }
 
 // cold: the pre-expiry brief. Same brief, written for a chat that may go cold; no /clear, no seed.
-async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, cold = false) {
+async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, mode: Mode = 'clear', noFork = false) {
   try {
+    // A chat that stays as it is may be picked up much later: the brief must stand alone.
+    const note = mode === 'clear' ? '' : COLD_NOTE
     const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
     const messages = await $.session.messages()
     const facts = extractFacts(messages, cfg.ignoreFiles)
@@ -250,18 +267,19 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
       result = await $.model.complete({
         model: FIRST_WRITER_MODEL,
         system: 'You summarize coding sessions into precise handoff briefs.',
-        prompt: briefPrompt(messages, facts, briefTemplate, cold ? COLD_NOTE : ''),
+        prompt: briefPrompt(messages, facts, briefTemplate, note),
         maxTokens: 12_000,
         timeoutMs: 150_000,
       })
     } catch (err) {
       result = { isAnswered: false, reason: `first-writer-threw ${String(err)}` }
     }
-    if (!usable(result)) {
+    // noFork: a fork re-reads the whole chat, which costs a full cache write when the chat is cold.
+    if (!usable(result) && !noFork) {
       await log($, `${FIRST_WRITER_MODEL} brief unusable session=${sessionId} reason=${result.reason ?? (result.isAnswered ? 'no-sections' : 'unknown')}; trying fork`)
       writer = 'fork'
       try {
-        result = await $.model.fork({ prompt: forkBriefPrompt(facts, briefTemplate, cold ? COLD_NOTE : '') })
+        result = await $.model.fork({ prompt: forkBriefPrompt(facts, briefTemplate, note) })
       } catch (err) {
         result = { isAnswered: false, reason: `fork-threw ${String(err)}` }
       }
@@ -272,7 +290,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
       result = await $.model.complete({
         model: BRIEF_MODEL,
         system: 'You summarize coding sessions into precise handoff briefs.',
-        prompt: briefPrompt(messages, facts, briefTemplate, cold ? COLD_NOTE : ''),
+        prompt: briefPrompt(messages, facts, briefTemplate, note),
         maxTokens: 12_000,
         timeoutMs: 90_000,
       })
@@ -301,14 +319,28 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const dropped = missingAnchors(facts.anchors ?? [], text, ...(facts.userLedger ?? []), facts.lastAssistantMessage ?? '')
     if (dropped.length) await log($, `brief writer left out ${dropped.length} anchors session=${sessionId}: ${dropped.slice(0, 10).join(', ')}`)
     await writeNotes($, cfg.notesFile, problem ? undefined : text, sessionId)
-    if (cold) {
+    if (mode !== 'clear') {
       // Pointer for the cold-cache guard hook (~/.claude/hooks/cold-cache-guard.js).
       await $.fs.write(`${briefDir}/ready-${sessionId}.txt`, briefPath)
+      if (cfg.moveOnNextMessage) {
+        const wait: Wait = { briefPath, tokens, chain, problem, count: messages.length, at: Date.now() }
+        await $.store.set(`wait:${sessionId}`, wait)
+      }
+    }
+    if (mode === 'cold') {
       await log($, `pre-expiry brief written ${briefPath} (${brief.length} chars) session=${sessionId}; chat left as it is`)
       $.ui.toast(`pre-expiry brief ready: ${briefPath}`)
       return
     }
     const link = await viewer($, briefDir, pagesDir, sessionId)
+    if (mode === 'wait') {
+      await $.store.set(`fired:${sessionId}`, 'waiting')
+      await log($, `brief written ${briefPath} (${brief.length} chars) session=${sessionId}; waiting for the user's next message`)
+      // A move that had no brief writes one through here; its own panel is already up.
+      if (!moving) showPanel($, { header: { mark: 'done', text: `brief ready · ${k(tokens)}` }, steps: [...(problem ? [briefStep(problem)] : []), { mark: 'done', text: 'this chat moves to a fresh one when you send your next message' }], link: link || undefined, sticky: true },
+        `brief ready at ${k(tokens)}: this chat moves to a fresh one when you send your next message`)
+      return
+    }
     pending = { oldSession: sessionId, briefPath, tokens, chain, link, problem, tail: redactSecrets(seedTail(facts)) }
     steps($, [briefStep(problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${sessionId}`, problem ? `clearing-facts-only:${problem}` : 'clearing')
@@ -339,7 +371,8 @@ const clearRetries = async ($: EngineInterface, sessionId: string) => Number(awa
 
 // Shared by turn.complete and turn.step: the fired, kill-switch and loop-guard checks, then
 // the handoff itself. Returns true when a handoff started.
-async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
+// wait: the soft line with moveOnNextMessage on. The brief is written and the chat stays until the user types.
+async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string, wait = false): Promise<boolean> {
   const fired = await $.store.get(`fired:${sessionId}`)
   // Every caller checks inFlight first, so a 'briefing' marker seen here is an orphan: the
   // module reloaded mid-handoff and the brief never landed. Retry instead of going quiet.
@@ -353,6 +386,12 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
     await $.store.set(`retries:${sessionId}`, tries + 1)
     await log($, `stale clearing marker session=${sessionId} (/clear never finished: restart or reload); retry ${tries + 1} of ${MAX_CLEAR_RETRIES}`)
   }
+  else if (fired === 'waiting') {
+    // The brief is written and the chat waits for the user. Only the hard line goes on from here.
+    if (wait) return false
+    await $.store.delete(`wait:${sessionId}`).catch(() => {})
+    await log($, `waiting session=${sessionId} crossed the hard line; handing off now`)
+  }
   else if (fired) return false
 
   const pane = await paneVar($)
@@ -363,7 +402,9 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   }
 
   // Not marked fired: once the user types, the next turn can hand off.
-  if (unattended >= cfg.maxUnattended) {
+  // The loop guard counts handoffs that clear with no user message. A waiting brief clears nothing
+  // until the user types, so it cannot chain.
+  if (!wait && unattended >= cfg.maxUnattended) {
     if (pausedSession !== sessionId) {
       pausedSession = sessionId
       await log($, `loop guard session=${sessionId}: ${unattended} handoffs with no user prompt; paused until one`)
@@ -372,16 +413,17 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
     }
     return false
   }
-  unattended++
+  if (!wait) unattended++
 
-  inFlight = true
+  inFlight = wait ? 'quiet' : 'brief'
   gated = undefined
   await $.store.set(`fired:${sessionId}`, 'briefing')
-  await log($, `threshold session=${sessionId} tokens=${tokens} threshold=${threshold} via=${via}`)
+  await log($, `threshold session=${sessionId} tokens=${tokens} threshold=${threshold} via=${via}${wait ? ' (the chat waits for the next message)' : ''}`)
   showPanel($, { header: { mark: 'spin', text: `auto-handoff · ${k(tokens)} / ${k(threshold)}` }, steps: [{ mark: 'spin', text: 'writing brief' }] },
-    `context ${k(tokens)} is past ${k(threshold)}: handing off`)
+    wait ? `context ${k(tokens)} is past ${k(threshold)}: writing the brief` : `context ${k(tokens)} is past ${k(threshold)}: handing off`)
   // Not awaited: the brief can take a while and /clear only runs once the session is idle.
-  handoff($, sessionId, tokens, threshold).finally(() => { inFlight = false })
+  const run = handoff($, sessionId, tokens, threshold, wait ? 'wait' : 'clear').finally(() => { inFlight = false; waitBrief = undefined })
+  if (wait) waitBrief = run
   return true
 }
 
@@ -404,9 +446,9 @@ async function preExpiry($: EngineInterface, sessionId: string) {
   const tokens = (await $.session.usage()).context.tokens
   if (tokens === undefined || tokens < PRE_EXPIRY_MIN_TOKENS) return
   coldBriefed = true
-  inFlight = true
+  inFlight = 'quiet'
   await log($, `pre-expiry session=${sessionId} tokens=${tokens}: idle ${Math.round(PRE_EXPIRY_AFTER_MS / 60000)} min, writing cold-safe brief`)
-  try { await handoff($, sessionId, tokens, 0, true) } finally { inFlight = false }
+  try { await handoff($, sessionId, tokens, 0, 'cold') } finally { inFlight = false }
 }
 
 // Kill switches. AUTO_HANDOFF_DISABLE turns the mod off for one session. DISABLE_AUTO_COMPACT
@@ -425,7 +467,7 @@ async function canHandOff($: EngineInterface, sessionId: string): Promise<boolea
   if (unattended >= cfg.maxUnattended || await paneVar($)) return false
   const fired = await $.store.get(`fired:${sessionId}`)
   if (isStaleClearing(fired)) return await clearRetries($, sessionId) < MAX_CLEAR_RETRIES
-  return !fired || fired === 'briefing'
+  return !fired || fired === 'briefing' || fired === 'waiting'
 }
 
 // The panel above the prompt. A module variable rather than $.state: $.state does not survive
@@ -560,9 +602,16 @@ export const register: Register = (on, options) => {
         return r
       }
       const threshold = await thresholdFor($, sessionId)
-      if (tokens < threshold && gated !== sessionId) { armIdle($, sessionId, tokens); return r }
+      if (tokens < threshold && gated !== sessionId) {
+        armIdle($, sessionId, tokens)
+        // When the chat was last busy, kept across a restart: a cold return with no idle brief
+        // (the PC slept through the timer) is known by it.
+        if (cfg.moveOnNextMessage && tokens >= PRE_EXPIRY_MIN_TOKENS) await $.store.set(`seen:${sessionId}`, Date.now())
+        return r
+      }
       cancelIdle()
-      await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete')
+      // A refused tool call promised the model a handoff, so a gated turn clears at once.
+      await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete', cfg.moveOnNextMessage && gated !== sessionId)
     } catch (err) {
       await log($, `turn.complete error ${String(err)}`)
     }
@@ -580,8 +629,8 @@ export const register: Register = (on, options) => {
         const tokens = (await $.session.usage()).context.tokens
         const projected = (tokens ?? 0) + unmeasured
         const threshold = await hardFor($, sessionId)
-        if (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
-          if (!inFlight && !pending) gated = sessionId
+        if (busy() || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
+          if (!busy()) gated = sessionId
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
           const crossed = tokens !== undefined && projected >= threshold
           return { deny: crossed
@@ -686,14 +735,127 @@ export const register: Register = (on, options) => {
       await startup($)
       await log($, 'startup chores ran on the first prompt: no SessionStart reached this mod')
     }
-    if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
+    // AUTO_HANDOFF_TEST_SDK_USER: a headless test run (claude -p) has no composer, so its prompts stand in for typed ones.
+    const isTyped = e.origin && (USER_ORIGINS.has(e.origin.kind) || (e.origin.kind === 'sdk' && !!await $.env.get('AUTO_HANDOFF_TEST_SDK_USER')))
+    if (isTyped) {
       unattended = 0
       coldBriefed = false
       if (pausedSession) hidePanel($) // the pause panel's "send a message to resume" is done
       pausedSession = undefined
+      if (cfg.moveOnNextMessage) {
+        // Only a message the user typed moves a chat: a task notification or a wake-up never does.
+        const held = await holdForMove($, e).catch(async (err: unknown) => { await log($, `hold error ${String(err)}; message let through`); return undefined })
+        if (held) return { drop: held }
+      }
     }
     return next(e)
   })
+}
+
+async function storedWait($: EngineInterface, sessionId: string): Promise<Wait | undefined> {
+  try {
+    const v = await $.store.get(`wait:${sessionId}`) as Partial<Wait> | undefined
+    if (typeof v?.briefPath !== 'string' || typeof v.chain !== 'string') return undefined
+    return { briefPath: v.briefPath, chain: v.chain, tokens: Number(v.tokens) || 0, problem: typeof v.problem === 'string' ? v.problem : undefined, count: typeof v.count === 'number' ? v.count : -1, at: Number(v.at) || 0 }
+  } catch {
+    return undefined
+  }
+}
+
+// The user sees these after "Prompt dropped by a hook:".
+const HELD = 'auto-handoff: your message is held. This chat moves to a fresh one and your message goes with it.'
+const HELD_MORE = 'auto-handoff: added to the message that is already held for the move.'
+
+// moveOnNextMessage: a message the user typed in a chat whose brief is ready (or that went cold with
+// no brief). Answers the drop reason when the message is held, undefined when it goes in as usual.
+async function holdForMove($: EngineInterface, e: { text: string; command?: unknown; attachments?: readonly unknown[] }): Promise<string | undefined> {
+  // A slash command is not a message. An image or a file cannot be carried: a mod's prompt does not expand them.
+  if (e.command || e.attachments?.length) return undefined
+  if (moving) {
+    moving.text = `${moving.text}\n\n${e.text}`
+    await $.store.set(`held:${moving.sessionId}`, { text: moving.text, at: Date.now() })
+    await log($, `move: a second message joins the held one session=${moving.sessionId}`)
+    return HELD_MORE
+  }
+  if (pending || (inFlight && !waitBrief) || await paneVar($)) return undefined
+  const sessionId = await $.session.id()
+  const w = await storedWait($, sessionId)
+  // With a brief ready, the count is only a fallback for move(): the brief's own figure will do.
+  const tokens = w?.tokens ?? (await $.session.usage()).context.tokens ?? 0
+  if (!w && !waitBrief) {
+    // No brief. Move only a cold chat that the mod has not finished with: the brief is written at the move.
+    const seen = Number(await $.store.get(`seen:${sessionId}`)) || 0
+    if (!seen || Date.now() - seen < COLD_AFTER_MS || tokens < PRE_EXPIRY_MIN_TOKENS) return undefined
+    if (await $.store.get(`fired:${sessionId}`)) return undefined
+  }
+  // A move that a restart cut left its message here; it goes first.
+  const earlier = await $.store.get(`held:${sessionId}`) as { text?: unknown } | undefined
+  const text = typeof earlier?.text === 'string' && earlier.text ? `${earlier.text}\n\n${e.text}` : e.text
+  moving = { sessionId, text, tokens }
+  await $.store.set(`held:${sessionId}`, { text, at: Date.now() })
+  await log($, `move: message held session=${sessionId} chars=${text.length} ${w ? `brief=${w.briefPath}` : waitBrief ? 'the brief is being written' : 'no brief yet (cold return)'}`)
+  showPanel($, { header: { mark: 'spin', text: 'auto-handoff · moving to a fresh chat' }, steps: [{ mark: 'done', text: 'your message is held' }] },
+    'your message is held: this chat moves to a fresh one and your message goes with it')
+  $.clock.after(MOVE_DELAY_MS, () => { move($).catch(async (err: unknown) => { await log($, `move error ${String(err)}`) }) })
+  return HELD
+}
+
+// The move itself, from a timer after the drop: finish or write the brief, add what is newer than
+// it and the held message, /clear, then the seed. Any failure sends the held message into this chat.
+async function move($: EngineInterface): Promise<void> {
+  const m = moving
+  if (!m) return
+  const held: Line = { mark: 'done', text: 'your message is held' }
+  try {
+    if (waitBrief) await waitBrief.catch(() => {})
+    inFlight = 'brief'
+    let w = await storedWait($, m.sessionId)
+    let raw = w && await readText($, w.briefPath)
+    if (!w || !raw) {
+      steps($, [held, { mark: 'spin', text: 'writing brief' }])
+      await handoff($, m.sessionId, m.tokens, 0, 'wait', true)
+      w = await storedWait($, m.sessionId)
+      raw = w && await readText($, w.briefPath)
+      if (!w || !raw) throw new Error('no brief written')
+    }
+    const messages = await $.session.messages()
+    const { header, body } = parseBrief(raw)
+    await $.fs.write(w.briefPath, withHeader(header, redactSecrets(carryBrief(body, m.text, messages, w.count))))
+    const briefDir = w.briefPath.replace(/\/[^/]+$/, '')
+    const link = await viewer($, briefDir, `${briefDir}/pages`, m.sessionId)
+    // The tail is read now, not at brief time: the last message may be newer than the brief.
+    pending = { oldSession: m.sessionId, briefPath: w.briefPath, tokens: w.tokens, chain: w.chain, link, problem: w.problem, tail: redactSecrets(seedTail(extractFacts(messages, cfg.ignoreFiles))), carried: m.text }
+    steps($, [held, briefStep(w.problem), { mark: 'spin', text: 'clearing' }])
+    await $.store.set(`fired:${m.sessionId}`, w.problem ? `clearing-facts-only:${w.problem}` : 'clearing')
+    await log($, `move: brief updated ${w.briefPath}; queueing /clear`)
+    await $.command.run({ command: 'clear' })
+    await log($, 'clear finished pending=yes (move)')
+    // Grace period: the host binds the new session id before the seed goes in.
+    $.clock.after(3_000, () => { seedFresh($).catch(async (err: unknown) => { await log($, `seed fallback error ${String(err)}`) }) })
+  } catch (err) {
+    // No move: a headless run cannot /clear, or the brief failed. The message must still arrive.
+    pending = undefined
+    moving = undefined
+    await $.store.set(`fired:${m.sessionId}`, 'clear-rejected').catch(() => {})
+    await $.store.delete(`wait:${m.sessionId}`).catch(() => {})
+    await log($, `move failed session=${m.sessionId} ${String(err)}; sending the held message into this chat`)
+    failed($, 'the chat could not move', 'your message goes into this chat as it is')
+    await deliverHere($, m.sessionId, m.text)
+  } finally {
+    inFlight = false
+  }
+}
+
+// The held message into the chat it was typed in. The mod sends it, so the hold does not catch it again.
+async function deliverHere($: EngineInterface, sessionId: string, text: string) {
+  try {
+    const r = await $.prompt.submit({ text, asUser: true })
+    if (r.drop === undefined) { await $.store.delete(`held:${sessionId}`); return }
+    await log($, `held message not delivered session=${sessionId}: ${r.drop}`)
+  } catch (err) {
+    await log($, `held message not delivered session=${sessionId} ${String(err)}`)
+  }
+  $.ui.toast('auto-handoff: your message was not delivered. Send it again.', { timeoutMs: 60_000 })
 }
 
 // Seeds the fresh session from the pending handoff, 3 s after /clear finishes.
@@ -701,6 +863,9 @@ async function seedFresh($: EngineInterface): Promise<void> {
   if (!pending) return
   const p = pending
   pending = undefined
+  // A message typed between the drop and here joined the held one (holdForMove).
+  const carried = p.carried === undefined ? undefined : moving?.text ?? p.carried
+  moving = undefined
   try {
     let newSession = await $.session.id()
     // The fallback can run a beat before the host binds the new session: wait for a new id.
@@ -733,7 +898,25 @@ async function seedFresh($: EngineInterface): Promise<void> {
     }
     // One line on screen; the model reads the brief from disk. A full brief as the
     // seed showed up as a wall of text the person never wrote.
-    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Start your first reply with the opening block that section describes; its first line is "↪ Handoff from session ${short(p.oldSession)}".${p.tail ? ` The text under the line below is shown to the user by code: your last message in the old chat and the files you wrote since their last message. Do not repeat it in your reply.${SEED_TAIL_MARK}${p.tail}` : ''}`
+    const from = short(p.oldSession)
+    const readBrief = `Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Start your first reply with the opening block that section describes; its first line is "↪ Handoff from session ${from}".`
+    const shown = 'shown to the user by code: your last message in the old chat and the files you wrote since their last message. Do not repeat it in your reply.'
+    if (carried !== undefined) {
+      // The user typed, so no handoff is unattended. The seed's origin is the mod, which the prompt hook does not count.
+      unattended = 0
+      const text = `${SEED_PREFIX} ${from}. The user sent the message below in the old chat. The mod held it, cleared the chat and carried the message here, word for word. ${readBrief} Then answer the message. The text under the last line is ${shown}${SEED_TAIL_MARK}${CARRIED_OPEN}${carried}${CARRIED_CLOSE}${p.tail ? `${SEED_TAIL_MARK}${p.tail}` : ''}`
+      // asUser: the model reads the prompt as the user's turn, not as "a plugin sent a message".
+      const sent = await $.prompt.submit({ text, asUser: true }).catch((err: unknown) => ({ drop: String(err) }))
+      if (sent.drop === undefined) {
+        for (const key of ['held', 'wait', 'seen']) await $.store.delete(`${key}:${p.oldSession}`).catch(() => {})
+        return
+      }
+      handedFrom = undefined
+      failed($, 'the seed prompt was rejected', `your message is in the brief; paste the brief path to carry on: ${p.briefPath}`)
+      await log($, `carried seed rejected ${sent.drop}`)
+      return
+    }
+    const text = `${SEED_PREFIX} ${from}. The previous session hit its context limit and was cleared. ${readBrief}${p.tail ? ` The text under the line below is ${shown}${SEED_TAIL_MARK}${p.tail}` : ''}`
     $.prompt.submit({ text }).catch((err: unknown) => {
       handedFrom = undefined
       failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)

@@ -96,7 +96,20 @@ export function userText(m: SessionMessage): string | undefined {
   if (m.role !== 'user') return undefined
   const raw = m.text.trim()
   if (!raw) return undefined
-  return isMeta(raw) ? undefined : raw
+  // A carried seed is the mod's prompt, but the part between the marks is the user's own message.
+  return carriedOf(raw) ?? (isMeta(raw) ? undefined : raw)
+}
+
+// The user's message inside a carried seed (register.tsx seedFresh), between these two marks.
+export const CARRIED_OPEN = '**Your message (carried over, word for word):**\n\n'
+export const CARRIED_CLOSE = '\n\n<!-- carried-end -->'
+/** The user's own message from a carried seed, or undefined when the text is not one. */
+export function carriedOf(text: string): string | undefined {
+  if (!text.includes(HANDOFF_TAG)) return undefined
+  const a = text.indexOf(CARRIED_OPEN)
+  if (a < 0) return undefined
+  const b = text.indexOf(CARRIED_CLOSE, a)
+  return text.slice(a + CARRIED_OPEN.length, b < 0 ? undefined : b).trim() || undefined
 }
 
 function isMeta(text: string): boolean {
@@ -270,6 +283,38 @@ export function seedTail(f: Facts): string {
   const parts: string[] = []
   if (f.lastAssistantMessage) parts.push(`**My last message in the old chat (copied by code, word for word):**\n\n${f.lastAssistantMessage}`)
   if (f.filesSinceUser?.length) parts.push(`**Files written since your last message:**\n${f.filesSinceUser.map(p => `- [${p.split(/[\\/]/).pop()}](${fileUrl(p)}) \`${p}\``).join('\n')}`)
+  return parts.join('\n\n')
+}
+
+// Move on the next message. The brief was written before the user typed, so at the move the code
+// adds three things: a note at the top of the Instructions (the turn is the user's, not the
+// system's), the transcript entries that landed after the brief, and the held message itself.
+export const CARRIED_NOTE = `**CARRIED MESSAGE. The user sent a message in the old chat. The mod held it, moved the chat here and sent it as this turn's prompt, word for word. It is under "Carried Message from the User" at the end of this brief. This wins over every line below that says the turn was triggered by the system, and over any PRIORITY line.**
+- After the opening block, answer the carried message first. Continue earlier work only if the message asks for it.
+- The carried message is the user's own. It counts as one of the "User Messages (verbatim)".
+- A bare "yes", "go" or "do it" approves only what the last assistant message named ("Last Assistant Message" below, also shown in the seed row). It approves nothing else. If that message named no action, ask what the yes is for.
+- The user read your last message before they typed. In the opening block, "Waiting on you" lists only what the carried message leaves open.
+- "After the Brief", when present, is newer than every section above it.`
+const CARRIED_MARK = '<!-- carried-start -->'
+const AFTER_BRIEF_CHARS = 20_000
+
+/**
+ * The brief as the fresh chat reads it after a move: the carried note, what landed after the brief
+ * was written (count: the number of transcript entries the brief saw), and the user's held message.
+ * Running it again on its own output replaces the earlier additions (a move cut by a restart runs twice).
+ */
+export function carryBrief(body: string, message: string, messages: readonly SessionMessage[], count: number): string {
+  const cut = body.indexOf(`\n\n${CARRIED_MARK}`)
+  const base = (cut < 0 ? body : body.slice(0, cut)).replace(`${CARRIED_NOTE}\n\n`, '').trimEnd()
+  const nl = base.indexOf('\n')
+  const noted = base.startsWith('## Instructions') && nl > 0
+    ? `${base.slice(0, nl)}\n\n${CARRIED_NOTE}\n\n${base.slice(nl).trimStart()}`
+    : `## Instructions\n\n${CARRIED_NOTE}\n\n${base}`
+  const newer = count >= 0 && count < messages.length ? messages.slice(count) : []
+  const after = renderTranscript(newer)
+  const parts = [noted, CARRIED_MARK]
+  if (after) parts.push(`## After the Brief (written by code)\nThese ${newer.length} transcript entries are newer than the brief: work that landed while the chat waited for the user.${after.length > AFTER_BRIEF_CHARS ? ' The oldest part is cut.' : ''}\n\n${after.slice(-AFTER_BRIEF_CHARS)}`)
+  parts.push(`## Carried Message from the User (verbatim, written by code)\nThe user typed this after everything above. It is this turn's request.\n\n${message}`)
   return parts.join('\n\n')
 }
 

@@ -18,10 +18,10 @@ export const BRIEF_DIR = '.claude/state/auto-handoff'
 // that never count as edits.
 // viewer: where the mod serves the brief pages, "host:port"; "tailscale" as the host means this
 // machine's Tailscale IP, or 127.0.0.1 without Tailscale. Blank: no server, and the link is the local file.
-export type Config = { threshold: number; maxUnattended: number; briefTemplate: string; instructionsTemplate: string; ignoreFiles?: RegExp; viewer: string; notesFile?: string }
+export type Config = { threshold: number; maxUnattended: number; briefTemplate: string; instructionsTemplate: string; ignoreFiles?: RegExp; viewer: string; notesFile?: string; moveOnNextMessage: boolean }
 // notesFile (opt-in): a file with <!-- auto-handoff:start --> and <!-- auto-handoff:end --> markers.
 // After each handoff the code writes a short State/Next/Open/Files block between them. No markers, no write.
-export const DEFAULTS: Config = { threshold: 160_000, maxUnattended: 2, briefTemplate: '~/.claude/auto-handoff/brief.md', instructionsTemplate: '~/.claude/auto-handoff/instructions.md', viewer: 'tailscale:3846' }
+export const DEFAULTS: Config = { threshold: 160_000, maxUnattended: 2, briefTemplate: '~/.claude/auto-handoff/brief.md', instructionsTemplate: '~/.claude/auto-handoff/instructions.md', viewer: 'tailscale:3846', moveOnNextMessage: false }
 export const MIN_HEADROOM = 40_000
 // Local change (2026-10-15). The configured threshold is a soft line: it hands off only at the end of
 // a turn, when no task is mid-step. HARD_MARGIN above it is the hard line, where tool calls are
@@ -32,6 +32,17 @@ export const HARD_MARGIN = 30_000
 // re-arms it until the user types again; the chat may go cold afterwards, so the brief says so.
 export const PRE_EXPIRY_AFTER_MS = 55 * 60_000
 export const PRE_EXPIRY_MIN_TOKENS = 125_000
+// Move on the next message (2026-11-19, option moveOnNextMessage, off by default). At the soft line
+// and at the idle brief the chat is left as it is. The user's next message is held, the chat is
+// cleared, and the message goes into the fresh chat with the brief. Why: 28 of 39 handoffs fired
+// under a second after the last assistant message, so the fresh chat answered nothing the user asked.
+// The hard line (HARD_MARGIN) still hands off at once.
+// COLD_AFTER: a chat idle this long has lost its 1 h prompt cache. When no idle brief was written
+// (the PC slept through the timer), the brief is written at the move.
+export const COLD_AFTER_MS = 60 * 60_000
+// /clear cannot run inside the prompt.submit hook: the engine refuses it ("it would wait on the turn
+// this hook is holding"). The hook drops the message and the move runs from a timer (step C, 2026-11-19).
+export const MOVE_DELAY_MS = 200
 // First writer, on the abbreviated transcript. Bench 2026-10-17 (5 sessions): recall 94%, critical 100%,
 // about 20x cheaper than Sonnet. The alias 'haiku' is Haiku 4.5 (83%), so the full id is needed.
 export const FIRST_WRITER_MODEL = 'claude-haiku-5-5'
@@ -66,6 +77,8 @@ export function parseConfig(options: Record<string, unknown>): Config {
   ignoreFiles: pattern(options.ignoreFiles),
   viewer: typeof options.viewer === 'string' ? options.viewer.trim() : DEFAULTS.viewer,
   notesFile: typeof options.notesFile === 'string' && options.notesFile.trim() ? options.notesFile.trim() : undefined,
+  // Only a plain true or "on" turns it on: a typo leaves the mod as it was.
+  moveOnNextMessage: options.moveOnNextMessage === true || options.moveOnNextMessage === 'on',
   }
 }
 
