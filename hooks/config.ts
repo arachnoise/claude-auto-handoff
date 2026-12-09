@@ -44,7 +44,7 @@ export const COLD_AFTER_MS = 60 * 60_000
 // this hook is holding"). The hook drops the message and the move runs from a timer (step C, 2026-11-19).
 export const MOVE_DELAY_MS = 200
 // First writer, on the abbreviated transcript. Bench 2026-10-17 (5 sessions): recall 94%, critical 100%,
-// about 20x cheaper than Sonnet. The alias 'haiku' is Haiku 4.5 (83%), so the full id is needed.
+// about 20x cheaper than Sonnet. Pin the full id: on 2026-10-17 the alias 'haiku' gave Haiku 4.5 (83%).
 export const FIRST_WRITER_MODEL = 'claude-haiku-5-5'
 // Writes the brief when the first writer and the session fork both fail.
 export const BRIEF_MODEL = 'claude-sonnet-5-5'
