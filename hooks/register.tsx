@@ -374,23 +374,31 @@ const clearRetries = async ($: EngineInterface, sessionId: string) => Number(awa
 // wait: the soft line with moveOnNextMessage on. The brief is written and the chat stays until the user types.
 async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string, wait = false): Promise<boolean> {
   const fired = await $.store.get(`fired:${sessionId}`)
+  // What a go-ahead does first. It waits for the kill-switch and loop-guard checks: a paused session
+  // crosses the hard line on every step, and must not spend a /clear retry or drop its waiting brief
+  // each time (seen live 2026-12-12: the user's next message was then not moved).
+  let first: (() => Promise<void>) | undefined
   // Every caller checks inFlight first, so a 'briefing' marker seen here is an orphan: the
   // module reloaded mid-handoff and the brief never landed. Retry instead of going quiet.
-  if (fired === 'briefing') await log($, `stale briefing marker session=${sessionId} (mod reloaded mid-handoff); retrying`)
+  if (fired === 'briefing') first = () => log($, `stale briefing marker session=${sessionId} (mod reloaded mid-handoff); retrying`)
   else if (isStaleClearing(fired)) {
     // Every caller checks pending first, so 'clearing' with nothing pending is an orphan: the app quit,
     // the PC rebooted or the mod reloaded between the brief and the end of /clear. Before 2026-11-19
     // such a session never handed off again and grew into the engine's own compaction.
     const tries = await clearRetries($, sessionId)
     if (tries >= MAX_CLEAR_RETRIES) return false
-    await $.store.set(`retries:${sessionId}`, tries + 1)
-    await log($, `stale clearing marker session=${sessionId} (/clear never finished: restart or reload); retry ${tries + 1} of ${MAX_CLEAR_RETRIES}`)
+    first = async () => {
+      await $.store.set(`retries:${sessionId}`, tries + 1)
+      await log($, `stale clearing marker session=${sessionId} (/clear never finished: restart or reload); retry ${tries + 1} of ${MAX_CLEAR_RETRIES}`)
+    }
   }
   else if (fired === 'waiting') {
     // The brief is written and the chat waits for the user. Only the hard line goes on from here.
     if (wait) return false
-    await $.store.delete(`wait:${sessionId}`).catch(() => {})
-    await log($, `waiting session=${sessionId} crossed the hard line; handing off now`)
+    first = async () => {
+      await $.store.delete(`wait:${sessionId}`).catch(() => {})
+      await log($, `waiting session=${sessionId} crossed the hard line; handing off now`)
+    }
   }
   else if (fired) return false
 
@@ -404,7 +412,7 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   // Not marked fired: once the user types, the next turn can hand off.
   // The loop guard counts handoffs that clear with no user message. A waiting brief clears nothing
   // until the user types, so it cannot chain.
-  if (!wait && unattended >= cfg.maxUnattended) {
+  if (!wait && isPaused()) {
     if (pausedSession !== sessionId) {
       pausedSession = sessionId
       await log($, `loop guard session=${sessionId}: ${unattended} handoffs with no user prompt; paused until one`)
@@ -413,6 +421,7 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
     }
     return false
   }
+  await first?.()
   if (!wait) unattended++
 
   inFlight = wait ? 'quiet' : 'brief'
@@ -461,13 +470,26 @@ async function paneVar($: EngineInterface): Promise<string | undefined> {
   return undefined
 }
 
-// Whether tryHandoff would go ahead for this session. The tool gate refuses calls only then,
-// so a session the mod will not hand off (pane, loop guard, already fired) is never blocked.
-async function canHandOff($: EngineInterface, sessionId: string): Promise<boolean> {
-  if (unattended >= cfg.maxUnattended || await paneVar($)) return false
+// The loop guard: maxConsecutiveHandoffs handoffs ran with no typed prompt, so none runs until one.
+const isPaused = () => unattended >= cfg.maxUnattended
+
+// Whether tryHandoff would go ahead for this session: 'go'; 'paused', where it would but the loop
+// guard holds it until the user types; or 'no'. The tool gate refuses calls past the hard line on
+// 'go' and on 'paused', so a session the mod will not hand off (kill switch, already fired) is never
+// blocked, and a paused one still cannot grow past the hard line (seen live 2026-12-12: 256k).
+async function handOffState($: EngineInterface, sessionId: string): Promise<'go' | 'paused' | 'no'> {
+  if (await paneVar($)) return 'no'
   const fired = await $.store.get(`fired:${sessionId}`)
-  if (isStaleClearing(fired)) return await clearRetries($, sessionId) < MAX_CLEAR_RETRIES
-  return !fired || fired === 'briefing' || fired === 'waiting'
+  const open = isStaleClearing(fired) ? await clearRetries($, sessionId) < MAX_CLEAR_RETRIES : !fired || fired === 'briefing' || fired === 'waiting'
+  return !open ? 'no' : isPaused() ? 'paused' : 'go'
+}
+
+// The paused refusal. The model ends its turn with the line below, on a line of its own: the
+// Homebot Stop hook (~/.claude/scripts/homebot-notify.py) pings the phone on a line that starts
+// with "HANDOFF READY:" and does not read like "none" or "no".
+const pausedDeny = (projected: number, threshold: number) => {
+  const n = `${unattended} handoff${unattended === 1 ? '' : 's'} in a row`
+  return `${HANDOFF_TAG} Not run: the context is past the hard line (${k(projected)} ≥ ${k(threshold)}) and auto-handoff is paused: ${n} ran with no message from the user, so no handoff comes until the user replies. Make no more tool calls. End this turn now with a short status, and make this its last line, on a line of its own:\nHANDOFF READY: auto-handoff paused at ${k(projected)} after ${n}; reply in this chat to go on.`
 }
 
 // The panel above the prompt. A module variable rather than $.state: $.state does not survive
@@ -629,10 +651,16 @@ export const register: Register = (on, options) => {
         const tokens = (await $.session.usage()).context.tokens
         const projected = (tokens ?? 0) + unmeasured
         const threshold = await hardFor($, sessionId)
-        if (busy() || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
+        const crossed = tokens !== undefined && projected >= threshold
+        const state = crossed && !busy() ? await handOffState($, sessionId) : 'no'
+        if (state === 'paused') {
+          // No handoff comes, and none is promised: not gated. The model ends the turn instead.
+          await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold} (paused by the loop guard)`)
+          return { deny: pausedDeny(projected, threshold) }
+        }
+        if (busy() || state === 'go') {
           if (!busy()) gated = sessionId
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
-          const crossed = tokens !== undefined && projected >= threshold
           return { deny: crossed
             ? `${HANDOFF_TAG} Not run: the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call. Make no more tool calls.`
             : `${HANDOFF_TAG} Not run: a handoff is already under way (context ${k(projected)}, line ${k(threshold)} not crossed). The fresh session will redo this call. Make no more tool calls.` }

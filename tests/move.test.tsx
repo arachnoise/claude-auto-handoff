@@ -269,6 +269,39 @@ describe('move on the next message', () => {
     expect(calls.beneath[0]!.text).toContain('The previous session hit its context limit') // the plain seed, no carried message
   })
 
+  // Seen live 2026-12-12: a paused chat crossed the hard line on every step. Each try deleted its
+  // waiting record and logged "handing off now", then the loop guard stopped it; the user's next message was not moved.
+  test('paused by the loop guard: the hard line refuses tools, keeps the waiting brief, and the next message moves the chat', { options: { moveOnNextMessage: true, maxConsecutiveHandoffs: 1 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await toWaiting($, calls)
+    calls.tokens = 200_000 // the hard line: one handoff, which uses up the guard
+    for await (const _ of $.turn.step({ turnId: 't2', index: 1, model: 'claude-fable-5-2', messageCount: 10 })) { /* drain */ }
+    await toSeed(calls)
+    expect(calls.cleared).toBe(1)
+    calls.tokens = 45_000
+    await $.turn.complete(TURN) // the seed turn sets the floor
+    calls.tokens = 165_000
+    await $.turn.complete(TURN) // the soft line: the fresh chat waits for the next message
+    await settle(() => calls.store['fired:new-session-1'] === 'waiting')
+    expect(calls.store['wait:new-session-1']).toBeDefined()
+
+    calls.tokens = 200_000 // past the hard line while paused
+    const refused = await $.tool.call({ tool: 'Read', file_path: '/x.txt' } as never)
+    expect(calls.ran).toBe(0)
+    expect('deny' in refused && refused.deny?.includes('\nHANDOFF READY: ')).toBe(true)
+    for (let i = 2; i < 4; i++) for await (const _ of $.turn.step({ turnId: 't3', index: i, model: 'claude-fable-5-2', messageCount: 10 })) { /* drain */ }
+    await settle(() => false)
+    expect(calls.cleared).toBe(1) // the pause holds
+    expect(calls.store['wait:new-session-1']).toBeDefined() // the brief still waits for the next message
+    expect(logOf(calls)).not.toContain('waiting session=new-session-1 crossed the hard line')
+
+    const r = await $.prompt.submit(typed('Go on'))
+    expect(r.drop).toContain('your message is held')
+    await toSeed(calls, 2)
+    expect(calls.cleared).toBe(2)
+    expect(calls.beneath[1]!.text).toContain(`${CARRIED_OPEN}Go on${CARRIED_CLOSE}`)
+  })
+
   test('while the waiting brief is written, tool calls run and a typed message waits for the brief', ON, async ($, on) => {
     const calls = engine(on, { tokens: 165_000, slowBrief: true })
     await $.turn.complete(TURN)

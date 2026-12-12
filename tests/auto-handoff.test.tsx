@@ -627,6 +627,37 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(2)
   })
 
+  // Seen live 2026-12-12: a chat paused by the loop guard ran tools past the hard line up to 256k.
+  test('progress guard: while paused, the hard line still refuses tools and asks for a HANDOFF READY line', { options: { maxConsecutiveHandoffs: 1 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 31_000, env: { AUTO_HANDOFF_TOKENS: '20000' }, toolChars: 4_000 })
+    await unattendedRounds($, calls, 2)
+    await settle(() => false)
+    expect(calls.cleared).toBe(1) // paused after one handoff
+    expect(calls.written[LOG_FILE]).toContain('loop guard session=new-session-1')
+    // The seeded session: floor 31k, soft line 71k, hard line 101k.
+    calls.tokens = 95_000
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    expect(calls.ran).toBe(1) // under the hard line: runs
+    calls.tokens = 120_000
+    const refused = await $.tool.call({ tool: 'Read', file_path: '/b.txt' })
+    expect(calls.ran).toBe(1) // past the hard line: refused, even while paused
+    const deny = 'deny' in refused ? refused.deny ?? '' : ''
+    expect(deny).toContain('[auto-handoff] Not run')
+    expect(deny).toContain('\nHANDOFF READY: auto-handoff paused at 121k after 1 handoff in a row; reply in this chat to go on.')
+    expect(deny).not.toContain('fresh one') // no handoff is coming
+    // The pause holds: no new handoff until the user types.
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.cleared).toBe(1)
+    // A typed prompt resumes, and the hard line hands off again.
+    await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } } as never)
+    const gated = await $.tool.call({ tool: 'Read', file_path: '/c.txt' })
+    expect('deny' in gated && gated.deny?.includes('handing off to a fresh one')).toBe(true)
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 1)
+    expect(calls.cleared).toBe(2)
+  })
+
   test('a turn whose tool output would cross the threshold stops before the next request', async ($, on) => {
     // The 2026-10-03 case: measured 63k, then reads worth ~140k land in one turn.
     const calls = engine(on, { tokens: 63_000, env: { AUTO_HANDOFF_TOKENS: '80000' }, toolChars: 560_000 })
