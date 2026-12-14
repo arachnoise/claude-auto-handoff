@@ -314,9 +314,12 @@ const AFTER_BRIEF_CHARS = 20_000
 // message undefined: a move at the end of an event's turn. The event note replaces the carried note,
 // and there is no "Carried Message from the User" section.
 export function carryBrief(body: string, message: string | undefined, messages: readonly SessionMessage[], count: number): string {
+  const atTurnEnd = message === undefined
   const cut = body.indexOf(`\n\n${CARRIED_MARK}`)
-  const base = (cut < 0 ? body : body.slice(0, cut)).replace(`${CARRIED_NOTE}\n\n`, '').replace(`${EVENT_NOTE}\n\n`, '').trimEnd()
-  const note = message === undefined ? EVENT_NOTE : CARRIED_NOTE
+  let base = cut < 0 ? body : body.slice(0, cut)
+  for (const n of [CARRIED_NOTE, EVENT_NOTE]) base = base.replace(`${n}\n\n`, '')
+  base = base.trimEnd()
+  const note = atTurnEnd ? EVENT_NOTE : CARRIED_NOTE
   const nl = base.indexOf('\n')
   const noted = base.startsWith('## Instructions') && nl > 0
     ? `${base.slice(0, nl)}\n\n${note}\n\n${base.slice(nl).trimStart()}`
@@ -324,8 +327,8 @@ export function carryBrief(body: string, message: string | undefined, messages: 
   const newer = count >= 0 && count < messages.length ? messages.slice(count) : []
   const after = renderTranscript(newer)
   const parts = [noted, CARRIED_MARK]
-  if (after) parts.push(`## After the Brief (written by code)\nThese ${newer.length} transcript entries are newer than the brief: work that landed while the chat waited${message === undefined ? '' : ' for the user'}.${after.length > AFTER_BRIEF_CHARS ? ' The oldest part is cut.' : ''}\n\n${after.slice(-AFTER_BRIEF_CHARS)}`)
-  if (message !== undefined) parts.push(`## Carried Message from the User (verbatim, written by code)\nThe user typed this after everything above. It is this turn's request.\n\n${message}`)
+  if (after) parts.push(`## After the Brief (written by code)\nThese ${newer.length} transcript entries are newer than the brief: work that landed while the chat waited${atTurnEnd ? '' : ' for the user'}.${after.length > AFTER_BRIEF_CHARS ? ' The oldest part is cut.' : ''}\n\n${after.slice(-AFTER_BRIEF_CHARS)}`)
+  if (!atTurnEnd) parts.push(`## Carried Message from the User (verbatim, written by code)\nThe user typed this after everything above. It is this turn's request.\n\n${message}`)
   return parts.join('\n\n')
 }
 
