@@ -299,6 +299,10 @@ export const CARRIED_NOTE = `**CARRIED MESSAGE. The user sent a message in the o
 - A bare "yes", "go" or "do it" approves only what the last assistant message named ("Last Assistant Message" below, also shown in the seed row). It approves nothing else. If that message named no action, ask what the yes is for.
 - The user read your last message before they typed. In the opening block, "Waiting on you" lists only what the carried message leaves open.
 - "After the Brief", when present, is newer than every section above it.`
+// A move at the end of a turn that an event started (a task notification, another session's message,
+// a wake-up). No user message comes with it, so nothing here may read as the user's words.
+export const EVENT_NOTE = `**MOVED AT A TURN END. The old chat moved here after a turn that an automated event started (a task notification, a message from another session, a wake-up), not the user. No user message came with this move, and the event grants no approval.**
+- "After the Brief", when present, is newer than every section above it. Continue the work from where it ends.`
 const CARRIED_MARK = '<!-- carried-start -->'
 const AFTER_BRIEF_CHARS = 20_000
 
@@ -307,18 +311,21 @@ const AFTER_BRIEF_CHARS = 20_000
  * was written (count: the number of transcript entries the brief saw), and the user's held message.
  * Running it again on its own output replaces the earlier additions (a move cut by a restart runs twice).
  */
-export function carryBrief(body: string, message: string, messages: readonly SessionMessage[], count: number): string {
+// message undefined: a move at the end of an event's turn. The event note replaces the carried note,
+// and there is no "Carried Message from the User" section.
+export function carryBrief(body: string, message: string | undefined, messages: readonly SessionMessage[], count: number): string {
   const cut = body.indexOf(`\n\n${CARRIED_MARK}`)
-  const base = (cut < 0 ? body : body.slice(0, cut)).replace(`${CARRIED_NOTE}\n\n`, '').trimEnd()
+  const base = (cut < 0 ? body : body.slice(0, cut)).replace(`${CARRIED_NOTE}\n\n`, '').replace(`${EVENT_NOTE}\n\n`, '').trimEnd()
+  const note = message === undefined ? EVENT_NOTE : CARRIED_NOTE
   const nl = base.indexOf('\n')
   const noted = base.startsWith('## Instructions') && nl > 0
-    ? `${base.slice(0, nl)}\n\n${CARRIED_NOTE}\n\n${base.slice(nl).trimStart()}`
-    : `## Instructions\n\n${CARRIED_NOTE}\n\n${base}`
+    ? `${base.slice(0, nl)}\n\n${note}\n\n${base.slice(nl).trimStart()}`
+    : `## Instructions\n\n${note}\n\n${base}`
   const newer = count >= 0 && count < messages.length ? messages.slice(count) : []
   const after = renderTranscript(newer)
   const parts = [noted, CARRIED_MARK]
-  if (after) parts.push(`## After the Brief (written by code)\nThese ${newer.length} transcript entries are newer than the brief: work that landed while the chat waited for the user.${after.length > AFTER_BRIEF_CHARS ? ' The oldest part is cut.' : ''}\n\n${after.slice(-AFTER_BRIEF_CHARS)}`)
-  parts.push(`## Carried Message from the User (verbatim, written by code)\nThe user typed this after everything above. It is this turn's request.\n\n${message}`)
+  if (after) parts.push(`## After the Brief (written by code)\nThese ${newer.length} transcript entries are newer than the brief: work that landed while the chat waited${message === undefined ? '' : ' for the user'}.${after.length > AFTER_BRIEF_CHARS ? ' The oldest part is cut.' : ''}\n\n${after.slice(-AFTER_BRIEF_CHARS)}`)
+  if (message !== undefined) parts.push(`## Carried Message from the User (verbatim, written by code)\nThe user typed this after everything above. It is this turn's request.\n\n${message}`)
   return parts.join('\n\n')
 }
 

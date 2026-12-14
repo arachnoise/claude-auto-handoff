@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
-import { CARRIED_CLOSE, CARRIED_NOTE, CARRIED_OPEN, carriedOf, carryBrief, extractFacts, userText } from '../hooks/brief.ts'
+import { CARRIED_CLOSE, CARRIED_NOTE, CARRIED_OPEN, EVENT_NOTE, carriedOf, carryBrief, extractFacts, userText } from '../hooks/brief.ts'
 import { parseConfig } from '../hooks/config.ts'
 import { LOG_FILE, TURN, USAGE, msg, settle as settleFor, stubCommon, stubFsRead } from './helpers.tsx'
 
@@ -358,5 +358,101 @@ describe('carried message in the brief', () => {
     const facts = extractFacts([msg('user', seed), msg('assistant', 'Deleted.')])
     expect(facts.lastUserMessage).toBe('Yes, delete it')
     expect(facts.userLedger).toEqual(['Yes, delete it'])
+  })
+})
+
+// 2026-12-14: a turn that an automated event started (task notification, another session's message,
+// a wake-up) moves the chat at its end when the soft-line brief waits. Nothing is carried as the user's words.
+describe('move at the end of an event turn', () => {
+  const event = (text: string) => typed(text, 'task-notification')
+  async function eventTurn($: T$, calls: Calls, text = '<task-notification>backup finished</task-notification>') {
+    expect((await $.prompt.submit(event(text))).drop).toBeUndefined() // the event goes in as usual
+    calls.messages.push(msg('user', text), msg('assistant', 'The backup finished: 42 files copied. Next I check the logs.'))
+    await $.turn.complete(TURN)
+  }
+
+  test('the chat moves at the turn end with a plain seed; the event is data, not the user\'s message', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000 })
+    await toWaiting($, calls)
+    await eventTurn($, calls)
+    await toSeed(calls, 2)
+    expect(calls.cleared).toBe(1)
+    expect(calls.beneath.length).toBe(2) // the event in the old chat, then the seed
+    const seed = calls.beneath[1]!
+    expect(seed.text).toContain('moved here at a turn end')
+    expect(seed.text).not.toContain(CARRIED_OPEN)
+    expect((seed.origin as { asUser?: boolean }).asUser).toBeUndefined()
+    const brief = calls.written[BRIEF]!
+    expect(brief).toContain(EVENT_NOTE)
+    expect(brief).not.toContain(CARRIED_NOTE)
+    expect(brief).not.toContain('## Carried Message from the User')
+    expect(brief).toContain('42 files copied') // After the Brief
+    expect(calls.store['fired:old-session']).toBe('seeded:new-session-1')
+    expect(calls.store['wait:old-session']).toBeUndefined()
+    expect(logOf(calls)).toContain('move: event turn ended session=old-session')
+  })
+
+  test('a turn with no waiting brief, or a typed turn, does not move at its end', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 100_000 })
+    await eventTurn($, calls) // under the soft line: no brief
+    calls.tokens = 170_000
+    await toWaiting($, calls)
+    await $.prompt.submit(typed('hi', 'composer', { command: { name: 'status' } })) // a slash command: not an event
+    await $.turn.complete(TURN)
+    await clock.advance(5_000)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+  })
+
+  test('event moves count toward the loop guard: when paused the chat stays and the hard line is the backstop', { options: { moveOnNextMessage: true, maxConsecutiveHandoffs: 1 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000 })
+    await toWaiting($, calls)
+    await eventTurn($, calls)
+    await toSeed(calls, 2)
+    expect(calls.cleared).toBe(1)
+    calls.tokens = 45_000
+    await $.turn.complete(TURN) // the seed turn sets the floor
+    calls.tokens = 170_000
+    await $.turn.complete(TURN)
+    await settle(() => calls.store['fired:new-session-1'] === 'waiting')
+    await eventTurn($, calls)
+    await clock.advance(5_000)
+    await settle(() => false)
+    expect(calls.cleared).toBe(1) // paused: no second move
+    expect(calls.store['wait:new-session-1']).toBeDefined()
+    expect(logOf(calls)).toContain('move at turn end skipped session=new-session-1: loop guard paused')
+  })
+
+  test('when /clear is refused the chat stays, its brief still waits, and nothing is sent as the user', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000, rejectClear: true })
+    await toWaiting($, calls)
+    await eventTurn($, calls)
+    await clock.advance(200)
+    await settle(() => logOf(calls).includes('move at turn end failed'))
+    expect(calls.beneath.length).toBe(1) // only the event itself
+    expect(calls.store['fired:old-session']).toBe('waiting')
+    expect(calls.store['wait:old-session']).toBeDefined()
+    // A second event turn does not try again.
+    await eventTurn($, calls)
+    await clock.advance(5_000)
+    await settle(() => false)
+    expect(logOf(calls).split('move: event turn ended').length).toBe(2)
+  })
+
+  test('a message typed during the move goes with it as the user\'s, with the carried note', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000 })
+    await toWaiting($, calls)
+    await eventTurn($, calls)
+    const r = await $.prompt.submit(typed('Yes, go on'))
+    expect(r.drop).toContain('already held')
+    await toSeed(calls, 2)
+    const seed = calls.beneath[1]!
+    expect(seed.text).toContain(`${CARRIED_OPEN}Yes, go on${CARRIED_CLOSE}`)
+    expect(seed.origin).toMatchObject({ kind: 'plugin', asUser: true })
+    const brief = calls.written[BRIEF]!
+    expect(brief).toContain(CARRIED_NOTE)
+    expect(brief).not.toContain(EVENT_NOTE)
+    expect(brief).toContain('42 files copied')
+    expect(brief.trimEnd().endsWith('Yes, go on')).toBe(true)
   })
 })

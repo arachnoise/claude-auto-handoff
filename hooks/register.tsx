@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage, Timer } from 'claude-code'
 import { CARRIED_CLOSE, CARRIED_OPEN, COLD_NOTE, assembleBrief, briefPrompt, carryBrief, extractFacts, extractNotesBlock, forkBriefPrompt, isValidBrief, markUnverifiedFigures, missingAnchors, redactSecrets, replaceNotesBlock, seedTail } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
@@ -24,7 +24,9 @@ const LOG = `~/${BRIEF_DIR}/auto-handoff.log`
 // problem: why the brief is facts only, when Haiku's summary was unusable.
 // tail: the last assistant message and the files since the user's last message, shown in the seed row.
 // carried: the user's message that started the move (moveOnNextMessage); the seed then holds it.
-type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string; tail?: string; carried?: string }
+// event: a move at the end of a turn an automated event started. count and messages: what carryBrief needs
+// if a typed message joins before the seed, when /clear has already emptied the transcript.
+type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string; tail?: string; carried?: string; event?: { count: number; messages: readonly SessionMessage[] } }
 // Move on the next message. 'clear': brief, /clear, seed (the hard line, or the option off).
 // 'cold': the pre-expiry brief. 'wait': the soft-line brief with the option on. The last two leave the chat as it is.
 type Mode = 'clear' | 'cold' | 'wait'
@@ -64,7 +66,13 @@ let gated: string | undefined
 let startedUp = false
 // The message being moved, from the drop to the seed. Its text is also in the store as held:<session>,
 // written before anything else: a restart between the drop and the seed must not lose what the user typed.
-let moving: { sessionId: string; text: string; tokens: number } | undefined
+// No text: a move at the end of an event's turn (moveAtTurnEnd). A message typed during it joins as text.
+let moving: { sessionId: string; text?: string; tokens: number } | undefined
+// The session whose current turn an automated event started (task notification, another session's
+// message, a wake-up) while its brief waited. At that turn's end the chat moves (moveAtTurnEnd).
+let eventTurn: string | undefined
+// A session whose move at a turn end failed: no second try; the hard line is its backstop.
+let eventMoveFailed: string | undefined
 // The soft-line brief while it is being written with the option on. A message typed meanwhile waits for it.
 let waitBrief: Promise<void> | undefined
 const busy = () => inFlight === 'brief' || !!pending
@@ -614,6 +622,10 @@ export const register: Register = (on, options) => {
       const tokens = (await $.session.usage()).context.tokens
       if (tokens === undefined) return r
       const sessionId = await $.session.id()
+      if (eventTurn === sessionId) {
+        eventTurn = undefined
+        if (await moveAtTurnEnd($, sessionId)) return r
+      }
       if (sessionId === seededSession && floor === undefined) {
         // Fallback only: turn.step sets the floor from the seed turn's first response. Reached
         // when that response carried no usage.
@@ -775,9 +787,35 @@ export const register: Register = (on, options) => {
         const held = await holdForMove($, e).catch(async (err: unknown) => { await log($, `hold error ${String(err)}; message let through`); return undefined })
         if (held) return { drop: held }
       }
+    } else if (cfg.moveOnNextMessage && !e.command && !(e.origin?.kind === 'plugin' && (e.origin as { name?: string }).name === $.plugin.name)) {
+      // An automated event (not the mod's own seed or redelivery). It goes in as usual and lands in the
+      // transcript; if a brief waits, the chat moves when this turn ends (moveAtTurnEnd).
+      if (!moving && !pending) eventTurn = await $.session.id()
     }
     return next(e)
   })
+}
+
+// moveOnNextMessage: the turn an automated event started has ended and the soft-line brief waits.
+// Move now, at a clean turn end, rather than at the hard line mid-step. Nothing is carried as the
+// user's words: the event is already in the transcript, and "After the Brief" copies it as data.
+// It counts toward the loop guard; when paused, the chat stays and the hard line is the backstop.
+async function moveAtTurnEnd($: EngineInterface, sessionId: string): Promise<boolean> {
+  if (!cfg.moveOnNextMessage || moving || eventMoveFailed === sessionId) return false
+  if (await $.store.get(`fired:${sessionId}`) !== 'waiting') return false
+  const w = await storedWait($, sessionId)
+  if (!w || await paneVar($)) return false
+  if (isPaused()) {
+    await log($, `move at turn end skipped session=${sessionId}: loop guard paused after ${unattended} handoffs with no user prompt`)
+    return false
+  }
+  unattended++
+  moving = { sessionId, tokens: w.tokens }
+  await log($, `move: event turn ended session=${sessionId} brief=${w.briefPath}; moving at the turn end (${unattended} in a row)`)
+  showPanel($, { header: { mark: 'spin', text: 'auto-handoff · moving to a fresh chat' }, steps: [{ mark: 'done', text: 'moving at a turn end' }] },
+    'moving this chat to a fresh one at a turn end')
+  $.clock.after(MOVE_DELAY_MS, () => { move($).catch(async (err: unknown) => { await log($, `move error ${String(err)}`) }) })
+  return true
 }
 
 async function storedWait($: EngineInterface, sessionId: string): Promise<Wait | undefined> {
@@ -800,7 +838,7 @@ async function holdForMove($: EngineInterface, e: { text: string; command?: unkn
   // A slash command is not a message. An image or a file cannot be carried: a mod's prompt does not expand them.
   if (e.command || e.attachments?.length) return undefined
   if (moving) {
-    moving.text = `${moving.text}\n\n${e.text}`
+    moving.text = moving.text === undefined ? e.text : `${moving.text}\n\n${e.text}`
     await $.store.set(`held:${moving.sessionId}`, { text: moving.text, at: Date.now() })
     await log($, `move: a second message joins the held one session=${moving.sessionId}`)
     return HELD_MORE
@@ -833,7 +871,7 @@ async function holdForMove($: EngineInterface, e: { text: string; command?: unkn
 async function move($: EngineInterface): Promise<void> {
   const m = moving
   if (!m) return
-  const held: Line = { mark: 'done', text: 'your message is held' }
+  const held: Line = { mark: 'done', text: m.text === undefined ? 'moving at a turn end' : 'your message is held' }
   try {
     if (waitBrief) await waitBrief.catch(() => {})
     inFlight = 'brief'
@@ -852,7 +890,7 @@ async function move($: EngineInterface): Promise<void> {
     const briefDir = w.briefPath.replace(/\/[^/]+$/, '')
     const link = await viewer($, briefDir, `${briefDir}/pages`, m.sessionId)
     // The tail is read now, not at brief time: the last message may be newer than the brief.
-    pending = { oldSession: m.sessionId, briefPath: w.briefPath, tokens: w.tokens, chain: w.chain, link, problem: w.problem, tail: redactSecrets(seedTail(extractFacts(messages, cfg.ignoreFiles))), carried: m.text }
+    pending = { oldSession: m.sessionId, briefPath: w.briefPath, tokens: w.tokens, chain: w.chain, link, problem: w.problem, tail: redactSecrets(seedTail(extractFacts(messages, cfg.ignoreFiles))), carried: m.text, ...(m.text === undefined ? { event: { count: w.count, messages } } : {}) }
     steps($, [held, briefStep(w.problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${m.sessionId}`, w.problem ? `clearing-facts-only:${w.problem}` : 'clearing')
     await log($, `move: brief updated ${w.briefPath}; queueing /clear`)
@@ -861,9 +899,17 @@ async function move($: EngineInterface): Promise<void> {
     // Grace period: the host binds the new session id before the seed goes in.
     $.clock.after(3_000, () => { seedFresh($).catch(async (err: unknown) => { await log($, `seed fallback error ${String(err)}`) }) })
   } catch (err) {
-    // No move: a headless run cannot /clear, or the brief failed. The message must still arrive.
     pending = undefined
     moving = undefined
+    if (m.text === undefined) {
+      // A move at a turn end carries no message: the chat keeps going with its brief waiting, and the hard line stays its backstop.
+      eventMoveFailed = m.sessionId
+      await $.store.set(`fired:${m.sessionId}`, 'waiting').catch(() => {})
+      await log($, `move at turn end failed session=${m.sessionId} ${String(err)}; the chat stays, the hard line is the backstop`)
+      failed($, 'the chat could not move', 'this chat keeps going; it hands off at the hard line')
+      return
+    }
+    // No move: a headless run cannot /clear, or the brief failed. The message must still arrive.
     await $.store.set(`fired:${m.sessionId}`, 'clear-rejected').catch(() => {})
     await $.store.delete(`wait:${m.sessionId}`).catch(() => {})
     await log($, `move failed session=${m.sessionId} ${String(err)}; sending the held message into this chat`)
@@ -892,7 +938,16 @@ async function seedFresh($: EngineInterface): Promise<void> {
   const p = pending
   pending = undefined
   // A message typed between the drop and here joined the held one (holdForMove).
-  const carried = p.carried === undefined ? undefined : moving?.text ?? p.carried
+  // A message typed during a move at a turn end makes it a carried move: the brief gets the carried note.
+  const carried = moving?.text ?? p.carried
+  if (p.event && carried !== undefined) {
+    try {
+      const { header, body } = parseBrief(await $.fs.read(p.briefPath) as string)
+      await $.fs.write(p.briefPath, withHeader(header, redactSecrets(carryBrief(body, carried, p.event.messages, p.event.count))))
+    } catch (err) {
+      await log($, `carried note not added to the brief ${String(err)}`)
+    }
+  }
   moving = undefined
   try {
     let newSession = await $.session.id()
@@ -944,7 +999,10 @@ async function seedFresh($: EngineInterface): Promise<void> {
       await log($, `carried seed rejected ${sent.drop}`)
       return
     }
-    const text = `${SEED_PREFIX} ${from}. The previous session hit its context limit and was cleared. ${readBrief}${p.tail ? ` The text under the line below is ${shown}${SEED_TAIL_MARK}${p.tail}` : ''}`
+    const why = p.event ? 'The previous chat moved here at a turn end, before its context limit; no user message came with the move.' : 'The previous session hit its context limit and was cleared.'
+    const text = `${SEED_PREFIX} ${from}. ${why} ${readBrief}${p.tail ? ` The text under the line below is ${shown}${SEED_TAIL_MARK}${p.tail}` : ''}`
+    // A move at a turn end used the waiting brief: its records go, as on a carried move.
+    if (p.event) for (const key of ['wait', 'seen']) await $.store.delete(`${key}:${p.oldSession}`).catch(() => {})
     $.prompt.submit({ text }).catch((err: unknown) => {
       handedFrom = undefined
       failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
