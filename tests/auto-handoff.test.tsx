@@ -4,8 +4,9 @@ import type { On, SessionMessage } from 'claude-code'
 import { briefPrompt, extractFacts, factsBlock, hasUnansweredLastRequest, isValidBrief, markUnverifiedFigures } from '../hooks/brief.ts'
 import { renderTemplate } from '../hooks/templates.ts'
 import { parseBrief } from '../hooks/viewer.ts'
+import { LOG_FILE, TURN, USAGE, msg, settle as settleFor, stubCommon, stubFsRead } from './helpers.tsx'
 
-type Calls = { compacts: number; steps: number; cleared: number; seeded: string[]; written: Record<string, string>; completes: number; tokens: number; prompts: string[]; toasts: string[]; ran: number }
+type Calls = { compacts: number; steps: number; cleared: number; seeded: string[]; written: Record<string, string>; completes: number; tokens: number; prompts: string[]; models: string[]; toasts: string[]; ran: number }
 
 // The test runs sandboxed, with no file access, so these stand in for the files in templates/:
 // the same headings and switches, shorter prose.
@@ -40,66 +41,35 @@ const BASIC: SessionMessage[] = [
   { role: 'assistant', text: 'on it', toolUses: [{ tool_use_id: 'r1', tool: 'Read', input: { file_path: 'src/parser.ts' } }] },
 ]
 
-const msg = (role: 'user' | 'assistant', text: string, toolUses: SessionMessage['toolUses'] = []): SessionMessage => ({ role, text, toolUses })
 const bash = (command: string, text?: string, isError?: true) => ({ tool_use_id: 'b', tool: 'Bash', input: { command }, ...(text === undefined ? {} : { text }), ...(isError ? { isError } : {}) })
 const edit = (file_path: string, tool = 'Edit') => ({ tool_use_id: 'e', tool, input: { file_path } })
 
-const TURN = { answer: 'ok', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' } as const
-const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-// The test runs under bun, which has timers; the hooks lib (es2023, no DOM) does not declare them.
-declare const setTimeout: (fn: (...args: never[]) => void, ms: number) => unknown
-
-// On Windows the engine hands fs hooks "/home/test/x" as "D:\home\test\x";
-// the fake file store keys on the POSIX spelling either way.
-const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/')
-// The mod's log lands in the fake file store too (sh append or fs.write); assertions about the files a handoff writes skip it.
+// Assertions about the files a handoff writes skip the mod's log.
 const files = (written: Record<string, string>) => Object.keys(written).filter(p => !p.endsWith('/auto-handoff.log'))
 
 // The engine beneath the plugin: everything the mod calls, answered from memory.
-function engine(on: On, opts: { tokens: number; files?: Record<string, string>; env?: Record<string, string>; brief?: string | null; messages?: SessionMessage[]; toolChars?: number; streamToolChars?: number; store?: Record<string, unknown>; stepUsage?: boolean; surfaces?: ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; noSh?: boolean }): Calls {
-  const calls: Calls = { compacts: 0, steps: 0, cleared: 0, seeded: [], written: {}, completes: 0, tokens: opts.tokens, prompts: [], toasts: [], ran: 0 }
+function engine(on: On, opts: { tokens: number; files?: Record<string, string>; env?: Record<string, string>; brief?: string | null; briefs?: (string | null)[]; messages?: SessionMessage[]; toolChars?: number; streamToolChars?: number; store?: Record<string, unknown>; stepUsage?: boolean; surfaces?: ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; noSh?: boolean; rejectClear?: boolean }): Calls {
+  const calls: Calls = { compacts: 0, steps: 0, cleared: 0, seeded: [], written: {}, completes: 0, tokens: opts.tokens, prompts: [], models: [], toasts: [], ran: 0 }
   let sessionId = 'old-session'
   let clears = 0
   mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
   clock = mock.clock(on) // the panel's spinner and collapse timers
   on('session.surfaces', async () => ({ value: opts.surfaces ?? ['terminal'] }))
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => { // the engine draws nothing in the band
-    const { Box } = $.ui.resolve(e)
-    return <Box />
-  })
+  stubCommon(on, calls.written, calls.toasts)
   mock.store(on, opts.store) // the test's $ has no store noun: what the mod finds in its store is seeded here
-  on('turn.complete', async () => ({ text: 'ok' }))
   on('session.usage', async () => ({ value: { startedAt: 0, context: { tokens: calls.tokens, window: 200_000 }, rateLimits: [] } }))
   on('session.id', async () => ({ value: sessionId }))
-  on('session.cwd', async () => ({ value: '/home/test/proj' }))
-  on('fs.read', async (_$, e) => {
-    const path = posix(e.path)
-    const text = calls.written[path] ?? opts.files?.[path]
-    // The shipped defaults: the real files in the mod's templates/ folder.
-    if (text === undefined && path.endsWith("/templates/brief.md")) return { value: SHIPPED_BRIEF }
-    if (text === undefined && path.endsWith("/templates/instructions.md")) return { value: SHIPPED_INSTRUCTIONS }
-    if (text === undefined) throw new Error(`ENOENT ${e.path}`)
-    return { value: text }
-  })
+  stubFsRead(on, path => calls.written[path] ?? opts.files?.[path], SHIPPED_BRIEF, SHIPPED_INSTRUCTIONS) // the shipped defaults: the real files in the mod's templates/ folder
   on('session.messages', async () => ({ value: opts.messages ?? BASIC }))
   on('model.complete', async (_$, e) => {
     calls.completes++
     calls.prompts.push(e.prompt)
+    calls.models.push(String(e.model))
+    const brief = opts.briefs && calls.completes <= opts.briefs.length ? opts.briefs[calls.completes - 1] : opts.brief
     return {
-      value: opts.brief === null
+      value: brief === null
         ? { isAnswered: false, reason: 'empty-reply', usage: USAGE }
-        : { isAnswered: true, text: opts.brief ?? '## Next Step\nFinish the parser refactor.', usage: USAGE },
-    }
-  })
-  on('fs.write', async (_$, e) => {
-    calls.written[posix(e.path)] = e.text
-    return { value: undefined }
-  })
-  on('fs.list', async (_$, e) => {
-    const dir = posix(e.path)
-    return {
-      value: Object.keys(calls.written).filter(p => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/'))
-        .map(p => ({ name: p.slice(dir.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })),
+        : { isAnswered: true, text: brief ?? '## Next Step\nFinish the parser refactor.', usage: USAGE },
     }
   })
   on('process.run', async (_$, e) => {
@@ -111,11 +81,8 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
     }
     return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('ui.toast', async (_$, e) => {
-    calls.toasts.push(e.text)
-    return { value: undefined }
-  })
   on('command.run', async () => {
+    if (opts.rejectClear) throw new Error('clear refused')
     calls.cleared++
     sessionId = `new-session-${++clears}`
     return {}
@@ -124,7 +91,6 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
     calls.seeded.push(e.text)
     return { text: e.text }
   })
-  on('classic.SessionStart', async () => ({}))
   on('session.compact', async (_$, e) => {
     calls.compacts++
     return { messages: e.messages }
@@ -174,9 +140,15 @@ async function band($: Parameters<TestBody>[0]): Promise<string> {
   }
 }
 
-async function settle(check: () => boolean) {
-  for (let i = 0; i < 50 && !check(); i++) await new Promise(r => setTimeout(r, 10))
+// One handoff, from the end of a turn to the seed prompt in the fresh session.
+async function runToSeed($: Parameters<TestBody>[0], calls: Calls) {
+  await $.turn.complete(TURN)
+  await settle(() => calls.cleared > 0)
+  await clock.advance(3_000)
+  await settle(() => calls.seeded.length > 0)
 }
+
+const settle = (check: () => boolean) => settleFor(check, 50)
 
 describe('auto-handoff', () => {
   test('below the threshold nothing happens', async ($, on) => {
@@ -195,18 +167,46 @@ describe('auto-handoff', () => {
     expect(files(calls.written)).toEqual(['/home/test/.claude/state/auto-handoff/old-session.md', '/home/test/.claude/state/auto-handoff/pages/old-session.html'])
     expect(calls.written['/home/test/.claude/state/auto-handoff/old-session.md']).toContain('Finish the parser refactor')
     // The log is how a failed handoff gets diagnosed: it must name the threshold and the brief.
-    const log = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
+    const log = calls.written[LOG_FILE] ?? ''
     expect(log).toContain('threshold session=old-session tokens=165000')
     expect(log).toContain('brief written /home/test/.claude/state/auto-handoff/old-session.md')
     expect(calls.cleared).toBe(1)
 
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded.length).toBe(1)
     // The seed is one line pointing at the brief on disk, not the brief itself.
     expect(calls.seeded[0]).toContain('Read the brief at /home/test/.claude/state/auto-handoff/old-session.md')
     expect(calls.seeded[0]).not.toContain('Finish the parser refactor')
+    // Under the line: the last assistant message, copied by code for the user. Above it: still one line.
+    const [head, tail] = (calls.seeded[0] ?? '').split('\n\n---\n\n')
+    expect(head?.split('\n').length).toBe(1)
+    expect(head).toContain('Do not repeat it in your reply.')
+    expect(tail).toBe('**My last message in the old chat (copied by code, word for word):**\n\non it')
+  })
+
+  test('the seed shows the last message and the files written since the user typed, with secrets masked', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, messages: [
+      msg('user', 'write the report'),
+      msg('assistant', 'draft done', [edit('/home/test/proj/old.md')]),
+      msg('user', 'now the final one'),
+      msg('assistant', 'Report is ready: 3 of 5 pass. Key hf_ABCDEFGHIJKLMNOPQRSTUV is in the env.', [edit('/home/test/proj/drafts/final report.md', 'Write')]),
+    ] })
+    await runToSeed($, calls)
+    const tail = (calls.seeded[0] ?? '').split('\n\n---\n\n')[1] ?? ''
+    expect(tail).toContain('Report is ready: 3 of 5 pass. Key hf_[REDACTED] is in the env.')
+    expect(tail).toContain('**Files written since your last message:**\n- [final report.md](file:///home/test/proj/drafts/final%20report.md) `/home/test/proj/drafts/final report.md`')
+    expect(tail).not.toContain('old.md')
+    // The brief on disk holds the earlier assistant text word for word.
+    expect(calls.written['/home/test/.claude/state/auto-handoff/old-session.md']).toContain('## Earlier Assistant Messages (verbatim, written by code)\nThe 1 assistant texts before the last one, oldest first. Long ones are cut in the middle.\n\ndraft done')
+  })
+
+  test('with no assistant text and no files, the seed stays one line', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, messages: [msg('user', 'hello')] })
+    await runToSeed($, calls)
+    expect(calls.seeded.length).toBe(1)
     expect(calls.seeded[0]?.split('\n').length).toBe(1)
+    expect(calls.seeded[0]).not.toContain('Do not repeat it')
   })
 
   test('fires once per session', async ($, on) => {
@@ -242,6 +242,24 @@ describe('auto-handoff', () => {
     expect(calls.completes).toBe(0)
   })
 
+  test('the first writer is Haiku 5.5, and one good reply is the only model call', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.models).toEqual(['claude-haiku-5-5'])
+    expect(calls.written[LOG_FILE] ?? '').toContain('brief writer=claude-haiku-5-5')
+  })
+
+  test('an unusable first writer falls through to the next writer', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, briefs: [null] })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.models).toEqual(['claude-haiku-5-5', 'claude-sonnet-5-5'])
+    const log = calls.written[LOG_FILE] ?? ''
+    expect(log).toContain('claude-haiku-5-5 brief unusable')
+    expect(calls.written['/home/test/.claude/state/auto-handoff/old-session.md']).toContain('Finish the parser refactor')
+  })
+
   test('a failed Haiku brief falls back to the facts and still hands off', async ($, on) => {
     const calls = engine(on, { tokens: 190_000, brief: null, messages: [msg('assistant', 'done', [edit('/repo/src/a.ts')])] })
     await $.turn.complete(TURN)
@@ -266,18 +284,35 @@ describe('auto-handoff', () => {
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     expect(calls.written['/home/test/.claude/state/auto-handoff/pages/old-session.html']).toBeDefined()
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
     expect(calls.seeded[0]).not.toContain('http://')
   })
 
-  test('a blank viewer setting means no server, and the link is the local file', { options: { viewer: '' } }, async ($, on) => {
-    const calls = engine(on, { tokens: 165_000 })
+  const NOTES_BRIEF = '## Next Step\nx\n\n## Notes Block\nState: refactor half done\nNext: run tests\nOpen: none\nFiles: a.ts'
+  test('notesFile: the notes block lands between the markers, the rest of the file is untouched', { options: { notesFile: 'tasks.md' } }, async ($, on) => {
+    const file = 'top\n<!-- auto-handoff:start -->\nold\n<!-- auto-handoff:end -->\nbottom'
+    const calls = engine(on, { tokens: 165_000, brief: NOTES_BRIEF, files: { '/home/test/proj/tasks.md': file } })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    const out = calls.written['/home/test/proj/tasks.md'] ?? ''
+    expect(out.startsWith('top\n<!-- auto-handoff:start -->')).toBe(true)
+    expect(out).toContain('- State: refactor half done')
+    expect(out).toContain('- Files: a.ts')
+    expect(out.endsWith('<!-- auto-handoff:end -->\nbottom')).toBe(true)
+    expect(out).not.toContain('old')
+  })
+  test('notesFile without markers: the file is left alone and the handoff still runs', { options: { notesFile: 'tasks.md' } }, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, brief: NOTES_BRIEF, files: { '/home/test/proj/tasks.md': 'no markers here' } })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.cleared).toBe(1)
+    expect(calls.written['/home/test/proj/tasks.md']).toBeUndefined()
+  })
+  test('a blank viewer setting means no server, and the link is the local file',{ options: { viewer: '' } }, async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await runToSeed($, calls)
     expect(calls.seeded[0]).toContain('file:///home/test/.claude/state/auto-handoff/pages/old-session.html')
   })
 
@@ -305,7 +340,7 @@ describe('auto-handoff', () => {
     expect(brief).toContain('continue that work immediately')
     expect(brief).toContain('You MUST produce a text response')
     expect(brief).not.toContain('PRIORITY')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(calls.seeded[0]).toContain('follow its Instructions section')
   })
@@ -321,7 +356,7 @@ describe('auto-handoff', () => {
     expect(first.depth).toBe('1')
     expect(calls.prompts[0]).toContain('**Handoff depth:** 1')
     expect(calls.written[`${dir}/pages/old-session.html`]).toContain('Session Context')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     // No Tailscale in the test, so the server falls back to localhost.
     expect(calls.seeded[0]).toContain('(readable copy: http://127.0.0.1:3846/old-sess)')
@@ -398,16 +433,27 @@ describe('auto-handoff', () => {
     const calls = engine(on, { tokens: 165_000, noSh: true })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
-    const log = calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log'] ?? ''
+    const log = calls.written[LOG_FILE] ?? ''
     expect(log).toContain('threshold session=old-session tokens=165000')
     expect(log).toContain('brief written /home/test/.claude/state/auto-handoff/old-session.md')
   })
 
   test('a new session writes missing templates and leaves existing ones alone', async ($, on) => {
     const calls = engine(on, { tokens: 1_000, files: { '/home/test/.claude/auto-handoff/brief.md': 'mine' } })
-    await $.classic.SessionStart({ source: 'startup' })
-    expect(files(calls.written)).toEqual(['/home/test/.claude/auto-handoff/instructions.md'])
+    await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
+    expect(files(calls.written).filter(f => !f.endsWith('.log'))).toEqual(['/home/test/.claude/auto-handoff/instructions.md'])
     expect(calls.written['/home/test/.claude/auto-handoff/instructions.md']).toContain('{{#priority}}')
+  })
+
+  test('with no SessionStart, the first prompt writes missing templates once', async ($, on) => {
+    const calls = engine(on, { tokens: 1_000, files: { '/home/test/.claude/auto-handoff/brief.md': 'mine' } })
+    await $.prompt.submit({ text: 'hi', origin: { kind: 'composer' } } as never)
+    expect(files(calls.written)).toContain('/home/test/.claude/auto-handoff/instructions.md')
+    const log = calls.written[LOG_FILE] ?? ''
+    expect(log).toContain('startup chores ran on the first prompt')
+    await $.prompt.submit({ text: 'again', origin: { kind: 'composer' } } as never)
+    const after = calls.written[LOG_FILE] ?? ''
+    expect(after.split('startup chores ran').length - 1).toBe(1)
   })
 
   test('renderTemplate keeps the branch that matches the flag', async () => {
@@ -446,17 +492,14 @@ describe('auto-handoff', () => {
 
   test('a /clear from the user without a pending handoff seeds nothing', async ($, on) => {
     const calls = engine(on, { tokens: 1_000 })
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     expect(calls.seeded.length).toBe(0)
   })
 
   test('a seeded session that starts above the threshold does not loop', async ($, on) => {
     // The 2026-10-03 live run: threshold 20k, every fresh session started at ~31k.
     const calls = engine(on, { tokens: 31_000, env: { AUTO_HANDOFF_TOKENS: '20000' } })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     await $.turn.complete(TURN) // the seed turn: sets the floor
     await $.turn.complete(TURN) // still ~31k: below floor + growth (a quarter of the threshold)
     await settle(() => false)
@@ -471,11 +514,8 @@ describe('auto-handoff', () => {
   test('a seeded session measures its floor at its first request, not at the end of its first turn', async ($, on) => {
     // Seen live: the seed turn read the whole mod and ran the suite three times, 47k to 129k,
     // with the pre-request check off; the floor landed at 129k and the next handoff moved out to 179k.
-    const calls = engine(on, { tokens: 165_000, stepUsage: true, toolChars: 560_000 })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    const calls = engine(on, { tokens: 165_000, stepUsage: true, toolChars: 640_000 })
+    await runToSeed($, calls)
 
     calls.tokens = 47_000 // the fresh session, brief and CLAUDE.md loaded
     await step($, 0) // the seed turn's first request: this is the floor
@@ -495,7 +535,7 @@ describe('auto-handoff', () => {
       await $.turn.complete(TURN)
       await settle(() => calls.cleared > before)
       if (calls.cleared === before) return
-      await $.classic.SessionStart({ source: 'clear' })
+      await clock.advance(3_000)
       await settle(() => calls.seeded.length >= calls.cleared)
       await $.turn.complete(TURN) // seed turn sets the floor
       calls.tokens += 60_000
@@ -518,10 +558,7 @@ describe('auto-handoff', () => {
 
   test('a seeded session gets 40k of headroom above its floor, not a config field', { options: { headroom: 1_000_000, growth: 1_000_000 } }, async ($, on) => {
     const calls = engine(on, { tokens: 120_000, env: { AUTO_HANDOFF_TOKENS: '100000' } })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     calls.tokens = 90_000 // floor 90k: the line moves to 130k
     await $.turn.complete(TURN) // seed turn sets the floor
     calls.tokens = 125_000
@@ -538,10 +575,7 @@ describe('auto-handoff', () => {
     // The 2026-10-04 live run: AUTO_HANDOFF_TOKENS=80000 left in a shell, seeded sessions start at
     // ~45k. max(80k, 45k + 20k) was 80k, so each seeded session handed off after ~35k of work: eight times.
     const calls = engine(on, { tokens: 85_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     calls.tokens = 45_000
     await $.turn.complete(TURN) // seed turn sets the floor: 35k of headroom, under the 40k minimum
     const warning = "threshold 80k (AUTO_HANDOFF_TOKENS) leaves 35k this session's 45k start: handing off at 85k instead"
@@ -559,10 +593,7 @@ describe('auto-handoff', () => {
 
   test('the headroom warning names /config when the threshold field is the source', { options: { threshold: 60_000 } }, async ($, on) => {
     const calls = engine(on, { tokens: 65_000 })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     calls.tokens = 45_000
     await $.turn.complete(TURN)
     expect(await band($)).toContain('(threshold in /config)')
@@ -570,10 +601,7 @@ describe('auto-handoff', () => {
 
   test('no headroom warning at the default threshold', async ($, on) => {
     const calls = engine(on, { tokens: 165_000 })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     calls.tokens = 45_000
     await $.turn.complete(TURN)
     expect(await band($)).not.toContain('threshold')
@@ -596,6 +624,37 @@ describe('auto-handoff', () => {
     await $.prompt.submit({ text: 'task done', origin: { kind: 'task-notification' } } as never)
     await $.turn.complete(TURN)
     await settle(() => false)
+    expect(calls.cleared).toBe(2)
+  })
+
+  // Seen live 2026-12-12: a chat paused by the loop guard ran tools past the hard line up to 256k.
+  test('progress guard: while paused, the hard line still refuses tools and asks for a HANDOFF READY line', { options: { maxConsecutiveHandoffs: 1 } }, async ($, on) => {
+    const calls = engine(on, { tokens: 31_000, env: { AUTO_HANDOFF_TOKENS: '20000' }, toolChars: 4_000 })
+    await unattendedRounds($, calls, 2)
+    await settle(() => false)
+    expect(calls.cleared).toBe(1) // paused after one handoff
+    expect(calls.written[LOG_FILE]).toContain('loop guard session=new-session-1')
+    // The seeded session: floor 31k, soft line 71k, hard line 101k.
+    calls.tokens = 95_000
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    expect(calls.ran).toBe(1) // under the hard line: runs
+    calls.tokens = 120_000
+    const refused = await $.tool.call({ tool: 'Read', file_path: '/b.txt' })
+    expect(calls.ran).toBe(1) // past the hard line: refused, even while paused
+    const deny = 'deny' in refused ? refused.deny ?? '' : ''
+    expect(deny).toContain('[auto-handoff] Not run')
+    expect(deny).toContain('\nHANDOFF READY: auto-handoff paused at 121k after 1 handoff in a row; reply in this chat to go on.')
+    expect(deny).not.toContain('fresh one') // no handoff is coming
+    // The pause holds: no new handoff until the user types.
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.cleared).toBe(1)
+    // A typed prompt resumes, and the hard line hands off again.
+    await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } } as never)
+    const gated = await $.tool.call({ tool: 'Read', file_path: '/c.txt' })
+    expect('deny' in gated && gated.deny?.includes('handing off to a fresh one')).toBe(true)
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 1)
     expect(calls.cleared).toBe(2)
   })
 
@@ -671,6 +730,45 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(1)
   })
 
+  test('a stale clearing marker (restart between the brief and /clear) is retried', async ($, on) => {
+    // The stuck chat: the PC rebooted with the marker at 'clearing', so the chat never handed off again.
+    const calls = engine(on, { tokens: 165_000, store: { 'fired:old-session': 'clearing' } })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.completes).toBe(1)
+    expect(calls.cleared).toBe(1)
+    expect(calls.written[LOG_FILE] ?? '').toContain('stale clearing marker session=old-session')
+    expect(calls.written[LOG_FILE] ?? '').toContain('retry 1 of 2')
+  })
+
+  test('a stale facts-only clearing marker is retried too', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, store: { 'fired:old-session': 'clearing-facts-only:empty-reply', 'retries:old-session': 1 } })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.cleared).toBe(1)
+    expect(calls.written[LOG_FILE] ?? '').toContain('retry 2 of 2')
+  })
+
+  test('a stale clearing marker is retried twice at most', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, store: { 'fired:old-session': 'clearing', 'retries:old-session': 2 } })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.completes).toBe(0)
+    expect(calls.cleared).toBe(0)
+  })
+
+  test('a rejected /clear is final: the session is not retried on its next turn', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000, rejectClear: true })
+    await $.turn.complete(TURN)
+    await settle(() => (calls.written[LOG_FILE] ?? '').includes('clear rejected'))
+    expect(calls.completes).toBe(1)
+    expect(calls.written[LOG_FILE] ?? '').toContain('clear rejected')
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.completes).toBe(1)
+    expect(calls.seeded.length).toBe(0)
+  })
+
   test('a clearing or seeded marker still means fired once', async ($, on) => {
     const calls = engine(on, { tokens: 165_000, store: { 'fired:old-session': 'seeded:new-session-1' } })
     await $.turn.complete(TURN)
@@ -678,7 +776,7 @@ describe('auto-handoff', () => {
     expect(calls.completes).toBe(0)
   })
 
-  test('the panel above the prompt walks the handoff, then collapses', async ($, on) => {
+  test('the panel above the prompt walks the handoff, then stays until dismissed', async ($, on) => {
     const calls = engine(on, { tokens: 165_000, stepUsage: true })
     expect(await band($)).toBe('')
     await $.turn.complete(TURN)
@@ -690,7 +788,7 @@ describe('auto-handoff', () => {
     await clock.advance(100)
     expect(await band($)).not.toBe(clearing) // the spinner moved
 
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     expect(await band($)).toContain('✓ cleared')
     expect(await band($)).toContain('starting the fresh session')
@@ -700,9 +798,9 @@ describe('auto-handoff', () => {
     const done = await band($)
     expect(done).toContain('✓ handed off · 165k → 47k')
     expect(done).toContain('[open brief](http://127.0.0.1:3846/old-sess)')
-    expect(done).not.toContain('Dismiss')
+    expect(done).toContain('Dismiss')
     await clock.advance(10_000)
-    expect(await band($)).toBe('')
+    expect(await band($)).toContain('✓ handed off · 165k → 47k')
     expect(calls.toasts).toEqual([])
   })
 
@@ -712,7 +810,7 @@ describe('auto-handoff', () => {
     await settle(() => calls.cleared > 0)
     await settle(() => calls.toasts.length > 0)
     expect(calls.toasts).toEqual(['context 165k is past 160k: handing off'])
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 47_000
     await step($, 0)
@@ -725,7 +823,7 @@ describe('auto-handoff', () => {
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     expect(await band($)).toContain('⚠ brief is facts only: the summary failed (empty-reply)')
-    await $.classic.SessionStart({ source: 'clear' })
+    await clock.advance(3_000)
     await settle(() => calls.seeded.length > 0)
     calls.tokens = 47_000
     await step($, 0)
@@ -766,14 +864,14 @@ describe('auto-handoff', () => {
   })
 
   test('a refused tool call hands off at the next request, and the stop line does not claim a size under the threshold', async ($, on) => {
-    const calls = engine(on, { tokens: 84_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
+    const calls = engine(on, { tokens: 114_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
     const refused = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
     expect('deny' in refused).toBe(true)
     calls.tokens = 72_500 // the next measurement comes in under the threshold
     const chunks = await step($)
     expect(calls.steps).toBe(0)
     const text = chunks.map(c => c.text ?? '').join('')
-    expect(text).toContain('A tool call was refused at the handoff threshold (80k)')
+    expect(text).toContain('A tool call was refused at the handoff threshold (110k)')
     expect(text).not.toContain('would carry')
     await settle(() => calls.cleared > 0)
     expect(calls.cleared).toBe(1)
@@ -787,27 +885,9 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(0)
   })
 
-  test("the person's own /clear dismisses the panel when no handoff is under way", async ($, on) => {
-    const calls = engine(on, { tokens: 165_000, stepUsage: true, brief: null })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
-    calls.tokens = 47_000
-    await step($, 0)
-    await clock.advance(10_000)
-    expect(await band($)).toContain('⚠ brief is facts only') // sticky
-    await $.classic.SessionStart({ source: 'clear' })
-    expect(await band($)).toBe('')
-    expect(calls.seeded.length).toBe(1)
-  })
-
   test('the handoff\'s own /clear keeps the panel', async ($, on) => {
     const calls = engine(on, { tokens: 165_000 })
-    await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    await $.classic.SessionStart({ source: 'clear' })
-    await settle(() => calls.seeded.length > 0)
+    await runToSeed($, calls)
     expect(await band($)).toContain('✓ cleared')
   })
 

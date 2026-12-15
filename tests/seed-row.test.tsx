@@ -27,6 +27,14 @@ test('linkify leaves a seed with no viewer link alone except for the path', asyn
   expect(out).not.toContain('http')
 })
 
+test('linkify leaves the copied text under the seed line alone', async () => {
+  const tail = '\n\n---\n\n**My last message in the old chat (copied by code, word for word):**\n\nSee https://example.com/x and the file at /home/me/notes.md now.\n- [a.md](file:///C:/a.md) `C:\\a.md`'
+  const out = linkify(SEED + tail)
+  expect(out.endsWith(tail)).toBe(true)
+  expect(out).toContain(`[dbd019e5-410b-4d91-8db9-6755b2924e48.md](file://${PATH})`)
+  expect(out).toContain(`[${URL}](${URL})`)
+})
+
 test('the seed row draws as a Markdown with clickable links on every surface', async $ => {
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...row(SEED, { kind: 'plugin', name: PLUGIN }) })
