@@ -23,7 +23,7 @@ type Calls = { cleared: number; beneath: { text: string; origin?: unknown }[]; w
 let clock: ReturnType<typeof mock.clock>
 
 // The engine beneath the mod, answered from memory. slowBrief: the writer model waits for calls.release().
-function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>; files?: Record<string, string>; rejectClear?: boolean; env?: Record<string, string>; slowBrief?: boolean; blockBeneath?: string }): Calls {
+function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>; files?: Record<string, string>; rejectClear?: boolean; env?: Record<string, string>; slowBrief?: boolean; blockBeneath?: string; dropSeed?: string }): Calls {
   let release = () => {}
   const gate = opts.slowBrief ? new Promise<void>(r => { release = r }) : Promise.resolve()
   const calls: Calls = { cleared: 0, beneath: [], written: { ...(opts.files ?? {}) }, completes: 0, toasts: [], tokens: opts.tokens, store: { ...(opts.store ?? {}) }, messages: [...CHAT], ran: 0, release }
@@ -53,6 +53,7 @@ function engine(on: On, opts: { tokens: number; store?: Record<string, unknown>;
   })
   on('prompt.submit', async (_$, e) => {
     calls.beneath.push({ text: e.text, origin: e.origin })
+    if (opts.dropSeed && e.text.includes('Handoff from session')) return { drop: opts.dropSeed }
     return opts.blockBeneath ? { drop: opts.blockBeneath } : { text: e.text }
   })
   on('turn.step', async function* (_$, e) {
@@ -437,6 +438,16 @@ describe('move at the end of an event turn', () => {
     await clock.advance(5_000)
     await settle(() => false)
     expect(logOf(calls).split('move: event turn ended').length).toBe(2)
+  })
+
+  test('a rejected seed after a move at a turn end keeps the old chat\'s records and tells the user', ON, async ($, on) => {
+    const calls = engine(on, { tokens: 170_000, dropSeed: 'BLOCKED BY HOOK' })
+    await toWaiting($, calls)
+    await eventTurn($, calls)
+    await toSeed(calls, 2)
+    await settle(() => logOf(calls).includes('seed rejected'))
+    expect(logOf(calls)).toContain('seed rejected BLOCKED BY HOOK')
+    expect(calls.store['wait:old-session']).toBeDefined()
   })
 
   test('a message typed during the move goes with it as the user\'s, with the carried note', ON, async ($, on) => {

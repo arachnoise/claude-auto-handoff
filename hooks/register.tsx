@@ -1013,13 +1013,16 @@ async function seedFresh($: EngineInterface): Promise<void> {
     }
     const why = p.event ? 'The previous chat moved here at a turn end, before its context limit; no user message came with the move.' : 'The previous session hit its context limit and was cleared.'
     const text = `${SEED_PREFIX} ${from}. ${why} ${readBrief}${p.tail ? ` The text under the line below is ${shown}${SEED_TAIL_MARK}${p.tail}` : ''}`
-    // A move at a turn end used the waiting brief: its records go, as on a carried move.
-    if (p.event) for (const key of ['wait', 'seen']) await $.store.delete(`${key}:${p.oldSession}`).catch(() => {})
-    $.prompt.submit({ text }).catch((err: unknown) => {
+    // A hook can drop the seed (a returned drop) or the call can throw: both are a rejection.
+    const sent = await $.prompt.submit({ text }).catch((err: unknown) => ({ drop: String(err) }))
+    if (sent.drop !== undefined) {
       handedFrom = undefined
       failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
-      return log($, `seed rejected ${String(err)}`)
-    })
+      await log($, `seed rejected ${sent.drop}`)
+      return
+    }
+    // A move at a turn end used the waiting brief: its records go only once the seed is in, as on a carried move.
+    if (p.event) for (const key of ['wait', 'seen']) await $.store.delete(`${key}:${p.oldSession}`).catch(() => {})
   } catch (err) {
     await log($, `seed error ${String(err)}`)
   }
